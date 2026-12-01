@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- Rewritten bilingual documentation (`README.md` and `README.en.md`) with architecture diagram, security model, troubleshooting notes, and project roadmap.
+- Rewritten bilingual documentation (`README.md` in English as primary, `README.zh-CN.md` in Simplified Chinese) with architecture diagram, security model, troubleshooting notes, and project roadmap.
 - GNU Affero General Public License v3.0 (`LICENSE`).
 - Open-source community files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and GitHub Issue / Pull Request templates).
 

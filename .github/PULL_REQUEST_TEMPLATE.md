@@ -20,4 +20,4 @@
 - [ ] 未硬编码任何本机盘符或个人路径（统一通过 `scripts/project_paths.py` 解析）
 - [ ] 未包含任何个人会话文件（`data.img`）、凭据、Token、日志或受版权保护的音频文件
 - [ ] 遵循 `.gitattributes` 的换行符规范（`.py`/`.toml`/`.md` 为 LF，`.ps1`/`.cmd` 为 CRLF）
-- [ ] 如涉及用户可见行为或配置模板变化，已同步更新 `README.md` / `README.en.md` / `CHANGELOG.md`
+- [ ] 如涉及用户可见行为或配置模板变化，已同步更新 `README.md` / `README.zh-CN.md` / `CHANGELOG.md`
