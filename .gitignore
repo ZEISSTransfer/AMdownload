@@ -13,8 +13,8 @@
 /tmp/
 /reports/
 
-# Local planning notes and scripts for the original deployment reports.
-/docs/AMdownload-Stage0-Planning.md
+# Local planning notes and internal deployment report helpers.
+/docs/*-Planning.md
 /docs/Todo-List.md
 /scripts/finalize_report.py
 /scripts/write_flow_report.py

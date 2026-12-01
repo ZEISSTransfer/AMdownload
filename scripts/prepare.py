@@ -11,7 +11,7 @@ from project_paths import APP, ROOT, require_tools
 
 
 def prepare_config():
-    template = (ROOT / "config" / "stage0.toml").read_text(encoding="utf-8")
+    template = (ROOT / "config" / "downloader.toml").read_text(encoding="utf-8")
     # The placeholder occurs inside quoted TOML strings.
     staging = json.dumps((ROOT / "staging").as_posix(), ensure_ascii=False)[1:-1]
     rendered = template.replace("@STAGING@", staging)
@@ -42,7 +42,7 @@ def main():
     prepare_config()
     if not backend.PATCHED.is_file():
         backend.patch_initramfs()
-    print("Stage 0 is configured. Open Login-AMdownload.cmd for the first login.")
+    print("AMdownload is configured. Open Login-AMdownload.cmd for the first login.")
 
 
 if __name__ == "__main__":

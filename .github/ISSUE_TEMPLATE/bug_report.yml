@@ -1,0 +1,73 @@
+name: Bug 反馈 / Bug Report
+description: 报告程序故障、部署失败、验收异常或文档错误
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确认你已移除所有敏感信息（Apple ID、密码、2FA 验证码、Bearer Token、签名 URL 及 `data.img`）。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题发生的环节 / Area
+      options:
+        - 首次初始化（Setup-AMdownload.ps1 / FFmpeg 配置）
+        - 本地账号登录与 2FA（Login-AMdownload.cmd / QEMU）
+        - 下载流程（Start-AMdownload.cmd）
+        - 音频验收与入库（Validate-And-Import.cmd）
+        - 本地播放（Play-Library.cmd）
+        - 文档或其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Describe the bug
+      description: 简明扼要地说明遇到了什么问题，以及你原本预期的行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 运行 ...
+        2. 输入 ...
+        3. 观察到报错 ...
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: Windows 版本与虚拟化状态 / OS & Virtualization
+      placeholder: "例如：Windows 11 24H2 x64，已开启 WHPX（或回退 TCG）"
+    validations:
+      required: true
+
+  - type: input
+    id: ffmpeg_version
+    attributes:
+      label: FFmpeg 版本 / FFmpeg Version
+      placeholder: "例如：FFmpeg 9.0.2（通过 AMDOWNLOAD_FFMPEG_BIN 指定）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的报错输出 / Sanitized Logs
+      description: 请粘贴终端报错信息或脱敏后的 JSON 验收结果（切勿粘贴账号、令牌或原始签名链接）。
+      render: text
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私与安全确认 / Privacy Checklist
+      options:
+        - label: 我确认提交内容不包含 Apple ID、密码、2FA 验证码、Token、data.img 或受版权保护的音频文件。
+          required: true

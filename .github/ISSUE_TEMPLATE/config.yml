@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞私密报告 / Report a Security Vulnerability
+    url: https://github.com/ZEISSTransfer/AMdownload/blob/main/SECURITY.md
+    about: 如涉及凭据安全、越权或路径穿越等敏感漏洞，请勿公开提交，先参阅 SECURITY.md。

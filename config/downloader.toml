@@ -1,4 +1,4 @@
-# AMdownload Stage 0 configuration for the pinned downloader.
+# AMdownload default configuration template for the pinned downloader.
 # Setup renders @STAGING@ for this installation.
 version = "0.2.0"
 

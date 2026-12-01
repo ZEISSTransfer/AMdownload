@@ -1,0 +1,26 @@
+name: 功能建议 / Feature Request
+description: 提出新功能想法、交互优化或路线图建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么痛点？ / Problem Statement
+      description: 描述你在使用过程中遇到的不便或希望改进的场景。
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的实现或体验 / Proposed Solution
+      description: 简述你希望达到的效果或交互方式。
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息 / Additional Context
+      description: 如有参考实现、截图或使用环境说明，欢迎补充。
