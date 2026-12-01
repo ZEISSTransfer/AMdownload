@@ -1,0 +1,59 @@
+# Installed upstream distributions, including their Git metadata and account disks.
+/app/
+/backend/
+/packages/
+
+# Local libraries, login state, validation results, and analysis output.
+/library/
+/staging/
+/quarantine/
+/state/
+/logs/
+/cache/
+/tmp/
+/reports/
+
+# Local planning notes and scripts for the original deployment reports.
+/docs/AMdownload-Stage0-Planning.md
+/docs/Todo-List.md
+/scripts/finalize_report.py
+/scripts/write_flow_report.py
+
+# Runtime files that may also be created outside the default directories.
+.applemusicdecrypt_history
+.applemusicdecrypt_tui
+data.img
+config.toml
+*.m4a
+*.alac
+*.aac
+*.flac
+*.mp3
+*.wav
+*.lrc
+cover.jpg
+cover.png
+*.log
+*.part
+*.partial
+
+# Local environments, editor settings, and backup copies.
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+[Tt]humbs.db
+.DS_Store
+*[Bb][Aa][Cc][Kk][Uu][Pp]*/
+* - 副本*/
+*.bak
+*.backup
+*.orig
+*.rej
+*.tmp
+*.swp
+*~
