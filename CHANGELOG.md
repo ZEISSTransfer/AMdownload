@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - Renamed the default downloader config template to `config/downloader.toml` and updated setup output messaging accordingly.
+- Sharpened project positioning, tool-selection guidance, and near-term roadmap in `README.md` and `README.zh-CN.md` to focus on Docker-free Windows ALAC archival and strict full-decode verification.
 
 ## [0.1.0] - 2026-12-02
 

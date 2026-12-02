@@ -2,7 +2,7 @@
 
 # AMdownload
 
-**A Windows-first Apple Music lossless archival, full-decode integrity verification, and local library workflow.**
+**A Windows-native, Docker-free Apple Music ALAC archival workflow with strict full-decode integrity verification and transparent local library indexing.**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#prerequisites)
@@ -17,21 +17,34 @@
 
 ## Overview
 
-**AMdownload** integrates [AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2), the local QEMU-hosted [wrapper-lite](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935) account backend, and an **FFmpeg**-based verification pipeline into a reproducible Windows workflow.
+**AMdownload** integrates [AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2), the local QEMU-hosted [wrapper-lite](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935) account backend, and an **FFmpeg**-based verification pipeline into a reproducible Windows workflow for archiving **true ALAC lossless audio** (up to 24-bit / 192 kHz).
 
-Rather than dumping raw downloads directly into your collection, AMdownload enforces a strict **stage → verify → import** discipline: downloaded tracks land in `staging/` first, are checked against catalog metadata and source stream specifications, undergo a strict full-track decode to confirm zero corruption, and are only then moved into `library/` with an updated local index.
+AMdownload focuses on two specific pain points on Windows:
+1. **Lower onboarding friction for ALAC on Windows**: No Docker Desktop, no WSL2 setup, and no hunting for legacy Android APKs to build containers manually—one bootstrap script prepares the pinned local QEMU backend and isolated Python runtime.
+2. **Verifiable archival over blind downloading**: Every track lands in `staging/` first, is checked against catalog metadata and source ALAC stream specifications (with no silent lossy fallback), undergoes a strict full-track FFmpeg decode to confirm zero corruption, and only then moves into `library/` with a local index record.
+
+---
+
+## Who This Is For (and When to Use Something Else)
+
+**AMdownload is a good fit if you:**
+- Use **Windows (x64)** and want **true Apple Music ALAC lossless** without installing Docker Desktop, configuring WSL2, or manually building a `wrapper` container.
+- Care about **knowing what actually landed in your library**: strict no-silent-downgrade verification, full-track decode checks, isolated quarantine for bad files, and clear provenance (version, spec, and region metadata) without overwriting existing files.
+
+**Consider another tool instead if you:**
+- Primarily want **AAC, Dolby Atmos, or Music Videos**, need **macOS / Linux / Docker** support, or want a mature all-in-one graphical desktop client today. Community tools such as [gamdl](https://github.com/glomatico/gamdl), [wenfeng110402/AppleMusic-Downloader](https://github.com/wenfeng110402/AppleMusic-Downloader), and [Casper-Feehily/AppleMusic-Downloader-enhanced](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced) (which also supports ALAC via a self-hosted `wrapper-v2` Docker container) are better suited for those workflows.
 
 ---
 
 ## Key Features
 
-- **Pinned, Reproducible Setup**: A single PowerShell setup script fetches and SHA-256 verifies pinned upstream Windows packages, extracts them with path-traversal guards, isolates project caches, and renders your local downloader configuration—no manual Python installation needed.
+- **Pinned, Docker-Free Windows Setup**: A single PowerShell setup script fetches and SHA-256 verifies pinned upstream Windows packages, extracts them with path-traversal guards, isolates project caches, and renders your local downloader configuration—no Docker Desktop, WSL2, or manual Python installation needed.
 - **Privacy-Focused Local Account Backend**: Runs `wrapper-lite` inside a local QEMU VM bound strictly to `127.0.0.1:12340`. A patched initramfs keeps login arguments and 6-digit 2FA codes strictly in guest RAM (never written to host logs or command-line arguments). Supports Windows Hypervisor Platform (WHPX) with automatic TCG fallback and clean disk sync/unmount on shutdown.
 - **Staging-First Verification & Library Import**:
-  - Downloads go to `staging/` first.
-  - Before import, AMdownload queries source catalog metadata and available ALAC stream specs, inspects the file via `ffprobe` (codec, sample rate, effective bit depth, channels, duration), and runs `ffmpeg -xerror -err_detect explode` across the entire track.
+  - Downloads go to `staging/` first so partial or unverified files never pollute your collection.
+  - Before import, AMdownload queries source catalog metadata and available ALAC stream specs, inspects the file via `ffprobe` (codec, sample rate, effective bit depth, channels, duration), and runs `ffmpeg -xerror -err_detect explode` across the entire track—with no silent fallback to lossy audio.
   - Verified files (along with `.lrc` lyrics and album cover art) are moved to `library/`, re-hashed (SHA-256) to verify zero corruption during move, and recorded in `reports/library-index.json`. Failed files are isolated into `quarantine/` without ever overwriting existing library entries.
-- **Independent Offline Playback**: Imported tracks can be played locally with the backend completely stopped via `Play-Library.cmd` or any audio player of your choice.
+- **Decoupled Offline Playback**: AMdownload focuses on archival rather than building a full music player. Imported tracks can be played with the backend completely stopped via your preferred local player (e.g., foobar2000, MusicBee) or the temporary `Play-Library.cmd` menu.
 
 ---
 
@@ -173,13 +186,13 @@ See [SECURITY.md](SECURITY.md) for the full security model. In short:
 
 ## Roadmap
 
-- [ ] **Unified Download & Verification Pipeline**: Combine download and validation into a single seamless per-track workflow with real-time status, resumable validation, safe shared-cover archiving for albums, and smart deduplication keyed by track ID + audio quality tier.
-- [ ] **Selectable Quality Tiers (ALAC & Standard AAC)**: Keep ALAC as default while offering standard stereo AAC tiers dynamically derived from each track's manifest, allowing multiple quality tiers of the same track to coexist cleanly.
-- [ ] **Multi-Region Single-Account Support**: Remove hardcoded `cn` region assumptions, dynamically detect active account storefront and catalog language, and handle cross-region share links gracefully.
-- [ ] **Desktop GUI + CLI Mode**: Build a clean graphical interface covering login/2FA, progress tracking, and "Open Folder" actions while retaining a lightweight CLI entry point (replacing the built-in playback menu).
-- [ ] **In-App Catalog Search**: Search tracks, artists, albums, and editions directly inside the app without copying URLs from a browser.
-- [ ] **Multi-Account Profiles (Future)**: Manage isolated per-account data disks locally with safe switching and optional proxy forwarding.
-- [ ] **Ready-to-Use Releases**: Provide pre-packaged Windows releases for frictionless onboarding.
+AMdownload is intentionally focused on **strict ALAC archival on Windows** rather than trying to become an all-in-one multi-format downloader or built-in music player. Near-term work focuses on completing a clean, single-submission archival loop ready for first-round real-world trials:
+
+- [ ] **Single-Submission Download, Verify & Import**: Combine downloading, source QA, full-track decode verification, and library import into one cohesive workflow—showing per-track outcomes (`imported`, `already in library`, or exact failure/retry state), supporting resumable validation after transient network errors, safely archiving shared album cover art, and opening the target folder directly (replacing the temporary CLI playback menu).
+- [ ] **Clear Provenance, Smart Deduplication & Cross-Region Handling**: Display artist, title, album/edition, verified ALAC spec, link region vs. account region, and validation status together per track; detect existing same-track/same-tier library files without overwriting collector tags (verifying file integrity and audio content when needed); remove hardcoded `cn` outer-script checks for single-account cross-region links; report partial album completions explicitly (e.g., `9/10` when one track has no ALAC stream) instead of silently downgrading.
+- [ ] **Streamlined First-Run Onboarding**: Polish the end-to-end path from GitHub clone to setup, initial 2FA login, first verified archive, and contextual troubleshooting so a new Windows user can follow the README independently.
+
+*Deferred until after first-round trial feedback*: further capabilities—such as bit-verified lossless ALAC → FLAC export for non-ALAC players/DAPs, batch auditing of existing local libraries, or a minimal graphical wrapper—will be scoped only where real usage warrants them.
 
 ---
 

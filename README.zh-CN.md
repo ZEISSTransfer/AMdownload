@@ -2,7 +2,7 @@
 
 # AMdownload
 
-**面向 Windows 的 Apple Music 无损音频下载、全曲完整性校验与本地曲库归档工具**
+**面向 Windows 的免 Docker Apple Music 真 ALAC 无损下载、全曲完整性验收与本地曲库归档工具**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#环境要求)
@@ -17,21 +17,34 @@
 
 ## 项目简介
 
-**AMdownload** 将 Apple Music 下载引擎（[AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2)）、本地 QEMU 账号后端（[wrapper-lite](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935)）以及基于 **FFmpeg** 的音频验收流程整合为一套可复现的 Windows 本地工作流。
+**AMdownload** 将 Apple Music 下载引擎（[AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2)）、本地 QEMU 账号后端（[wrapper-lite](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935)）以及基于 **FFmpeg** 的全曲验收流程整合为一套可复现的 Windows 本地工作流，专注**真 ALAC 无损音频（最高 24-bit / 192 kHz）的获取与归档**。
 
-与直接手动拼装命令行工具不同，AMdownload 聚焦于**部署可复现、账号凭据隔离、先验收后入库**：所有下载文件先进入暂存区，经源规格核对与整首无错误解码校验通过后，才会移入正式本地曲库并写入索引，确保入库音频完整、规格真实且脱离账号后端仍可独立播放。
+项目聚焦解决 Windows 下收藏 Apple Music 无损曲库时的两段核心痛点：
+1. **降低 Windows 下真 ALAC 的首次上手门槛**：无需安装 Docker Desktop、无需配置 WSL2，也无需自行寻找旧版安卓 APK 手动构建容器；一条引导脚本即可完成固定版本运行环境、本地 QEMU 后端与隔离 Python 环境的初始化（此处省去的是环境搭建与排错步骤，并非承诺极低内存或磁盘占用）。
+2. **先验真、后入库的透明归档**：所有下载文件先落入 `staging/`，核对目录元数据与最高可用 ALAC 源规格（绝不静默降级为有损格式），经 FFmpeg 整首无错误解码校验通过后才移入 `library/` 并写入曲库索引，确保入库成品完整、规格真实且脱离账号后端仍可独立播放。
+
+---
+
+## 适用人群与工具选型说明
+
+**以下场景适合使用 AMdownload：**
+- 你在 **Windows（x64）** 上希望获取 **Apple Music 原生 ALAC 无损**，但不想为了下歌去折腾 WSL2、Docker Desktop 或手动寻找 APK 构建 `wrapper` 容器。
+- 你在意曲库的长期整洁与可验证性：需要严格的**不静默降级**策略、全曲零错误解码验真、坏文件隔离，以及清晰可核对的曲目版本、实测规格与来源信息，且不希望重复操作静默覆盖已有收藏。
+
+**以下场景更建议直接使用其他成熟开源项目：**
+- 如果你主要需求是下载 **AAC、杜比全景声（Dolby Atmos）或 MV**，或者需要 **macOS / Linux / Docker** 跨平台支持以及现成的全功能图形化桌面端，推荐直接选用 [gamdl](https://github.com/glomatico/gamdl)、[wenfeng110402/AppleMusic-Downloader](https://github.com/wenfeng110402/AppleMusic-Downloader) 或 [Casper-Feehily/AppleMusic-Downloader-enhanced](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced)（该增强版支持通过自建 `wrapper-v2` Docker 容器下载 ALAC）。
 
 ---
 
 ## 核心特性
 
-- **版本锁定与一键初始化**：通过 PowerShell 引导脚本获取并校验固定版本的上游构建（SHA-256 完整性校验、防路径穿越安全解压、项目内隔离缓存），无需手工配置 Python 环境。
+- **版本锁定与免 Docker 一键初始化**：通过 PowerShell 引导脚本获取并校验固定版本的上游构建（SHA-256 完整性校验、防路径穿越安全解压、项目内隔离缓存），无需安装 Docker Desktop、WSL2 或手工配置 Python 环境。
 - **隐私优先的本地账号后端**：在本地 QEMU 虚拟机中托管 `wrapper-lite`，自动修补 initramfs 使账号凭据与 2FA 验证码仅留存来宾内存（RAM），不写入宿主日志或命令行参数；支持 WHPX 硬件加速并自动回退 TCG，退出时优雅同步并卸载数据盘。
 - **暂存 → 全曲验收 → 入库流水线**：
   - 下载结果先落入 `staging/`，避免半成品或损坏文件污染正式曲库。
-  - 入库前自动比对源曲目元数据与最高可用 ALAC 规格，通过 `ffprobe` 校验编码、采样率、有效位深、声道数与时长，并使用 `ffmpeg -xerror -err_detect explode` 完整解码整首至末尾。
+  - 入库前自动比对源曲目元数据与最高可用 ALAC 规格，通过 `ffprobe` 校验编码、采样率、有效位深、声道数与时长，并使用 `ffmpeg -xerror -err_detect explode` 完整解码整首至末尾，绝不静默降级为有损格式。
   - 校验通过且确认移动前后 SHA-256 一致后，连同歌词（`.lrc`）与专辑封面一并归档至 `library/` 并写入 `reports/library-index.json`；异常文件自动移入 `quarantine/` 隔离，绝不静默覆盖曲库已有文件。
-- **脱离后端独立播放**：已入库曲目可通过本地菜单（`Play-Library.cmd`）或任意你偏好的第三方无损播放器直接离线播放。
+- **下载归档与播放解耦**：AMdownload 专注做好可靠归档，不重造全功能播放器。已入库曲目脱离账号后端即可直接用 foobar2000、MusicBee 等你偏好的本地无损播放器打开，或通过当前临时保留的 `Play-Library.cmd` 试听验证。
 
 ---
 
@@ -188,15 +201,13 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 
 ## 发展路线图
 
-AMdownload 正在持续演进，目标是成为面向更广泛用户的开箱即用型 Apple Music 本地音频归档工具：
+AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
 
-- [ ] **下载与验收入库一体化**：合并下载与验收为单次流畅提交，支持逐曲实时状态展示、中断续验、同专辑共享封面安全归档，以及基于「曲目 ID + 实际音质档位」的智能去重（库中已有同档成品时直接定位本地目录，跨区同档音频自动比对去重）。
-- [ ] **多音质档位选择**：在默认无损 ALAC 之外新增标准立体声 **AAC** 选项，按曲目源清单动态展示可用档位，支持同一曲目的不同音质档位共存入库。
-- [ ] **全区单账号支持**：解除外层地区硬编码限制，动态适配当前登录账号所属区域与目录语言，优化跨区分享链接识别与错误原因提示。
-- [ ] **现代化桌面图形界面（GUI）与 CLI 双模式**：提供美观易用的图形界面（集成首次登录、2FA 验证、逐曲进度与「打开所在文件夹」），同时保留轻量级命令行入口，并用目录快捷跳转替代内置简易播放器。
-- [ ] **应用内曲目搜索**：支持直接在应用内按关键词搜索曲目、艺人、专辑与不同发行版本并一键下载，无需频繁往返浏览器复制链接。
-- [ ] **多账号配置切换（远期规划）**：支持本地隔离保存多个账号数据盘并安全切换，按需支持外区网络代理配置。
-- [ ] **开箱即用 Release 打包分发**：提供包含固定运行时依赖的打包发布方案，降低普通用户上手门槛。
+- [ ] **单次提交完成下载、验收与入库**：合并当前的下载与验收两步操作，贴一次链接即自动完成下载、源规格核对、全曲解码校验与入库，统一呈现「已入库」「已在曲库」或具体失败/重试原因；支持查询临时失败后的续验重试、同专辑共享封面安全归档，以及直接定位成品目录（替代当前的简易命令行播放菜单）。
+- [ ] **透明的收藏信息、智能去重与跨区链接处理**：在同一结果视图中清晰展示歌手、曲名、专辑与发行版本、实测 ALAC 规格、链接地区与账号地区及验收结论；按「曲目 ID + 实际音质档位」（必要时核对已有文件完整性与音频内容）识别重复收藏，保留原有曲库标签并说明未重复落盘原因；解除外层脚本的国区硬编码以支持单账号处理跨区链接；整张专辑若遇个别仅提供有损流的曲目，明确报告部分完成（如 `9/10`）并列出缺曲，绝不静默降级。
+- [ ] **收拢首次上手体验，面向首轮真实试用**：整理从 GitHub 克隆、环境准备、首次 2FA 登录到首曲验真入库与按情境排错的清晰引导，让熟悉 GitHub 的 Windows 用户能够独立跑通整套流程。
+
+*首轮试用后的备选方向（暂不预先堆叠）*：诸如面向不支持 ALAC 设备/随身播放器的真无损 FLAC 校验导出、本地既有无损曲库批量体检或极简图形入口等能力，将完全基于真实使用反馈再决定是否排期。
 
 ---
 
