@@ -20,7 +20,7 @@
 **AMdownload** 将 Apple Music 下载引擎（[AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2)）、本地 QEMU 账号后端（[wrapper-lite](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935)）以及基于 **FFmpeg** 的全曲验收流程整合为一套可复现的 Windows 本地工作流，专注**真 ALAC 无损音频（最高 24-bit / 192 kHz）的获取与归档**。
 
 项目聚焦解决 Windows 下收藏 Apple Music 无损曲库时的两段核心痛点：
-1. **降低 Windows 下真 ALAC 的首次上手门槛**：无需安装 Docker Desktop、无需配置 WSL2，也无需自行寻找旧版安卓 APK 手动构建容器；一条引导脚本即可完成固定版本运行环境、本地 QEMU 后端与隔离 Python 环境的初始化（此处省去的是环境搭建与排错步骤，并非承诺极低内存或磁盘占用）。
+1. **降低 Windows x64 下部署 ALAC 环境的门槛**：无需安装 Docker Desktop 或配置 WSL2，一条引导脚本即可基于已校验的上游压缩包准备本地 QEMU 后端与隔离 Python 环境。[当前安装条件](#3-初始化运行环境)
 2. **先验真、后入库的透明归档**：所有下载文件先落入 `staging/`，核对目录元数据与最高可用 ALAC 源规格（绝不静默降级为有损格式），经 FFmpeg 整首无错误解码校验通过后才移入 `library/` 并写入曲库索引，确保入库成品完整、规格真实且脱离账号后端仍可独立播放。
 
 ---
@@ -29,7 +29,7 @@
 
 **以下场景适合使用 AMdownload：**
 - 你在 **Windows（x64）** 上希望获取 **Apple Music 原生 ALAC 无损**，但不想为了下歌去折腾 WSL2、Docker Desktop 或手动寻找 APK 构建 `wrapper` 容器。
-- 你在意曲库的长期整洁与可验证性：需要严格的**不静默降级**策略、全曲零错误解码验真、坏文件隔离，以及清晰可核对的曲目版本、实测规格与来源信息，且不希望重复操作静默覆盖已有收藏。
+- 你在意**实际规格、全曲验收与正式库安全**：希望核对实测 ALAC 规格、杜绝静默降级、完成全曲解码验收，且不覆盖正式曲库中的已有文件。首轮试用计划在同一条结果里交代地区和发行版本。
 
 **以下场景更建议直接使用其他成熟开源项目：**
 - 如果你主要需求是下载 **AAC、杜比全景声（Dolby Atmos）或 MV**，或者需要 **macOS / Linux / Docker** 跨平台支持以及现成的全功能图形化桌面端，推荐直接选用 [gamdl](https://github.com/glomatico/gamdl)、[wenfeng110402/AppleMusic-Downloader](https://github.com/wenfeng110402/AppleMusic-Downloader) 或 [Casper-Feehily/AppleMusic-Downloader-enhanced](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced)（该增强版支持通过自建 `wrapper-v2` Docker 容器下载 ALAC）。
@@ -108,6 +108,8 @@ cd AMdownload
 
 ### 3. 初始化运行环境
 
+> **新安装提示**：2026-12-04 实测，当前锁定的 Windows 下载器构建（`AppleMusicDecrypt-Windows`）下载地址返回 `404`，没有该原版 ZIP 缓存的新安装会在此中止。已有安装可照常使用；若持有匹配的原始 ZIP，可按[部署依赖清单](scripts/Get-DeploymentPackages.ps1)中的文件名放入 `packages/`，经 SHA-256 核验后复用。`wrapper-lite` 为独立依赖。
+
 在项目根目录打开 PowerShell，运行一键初始化脚本：
 
 ```powershell
@@ -120,9 +122,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 3. 根据 [config/downloader.toml](config/downloader.toml) 生成适配当前安装路径的本地配置文件；
 4. 修补本地 QEMU 后端的 initramfs 镜像并创建所需运行目录。
 
-> **离线缓存与复用提示**：
-> - 如果你已持有对应版本的上游 ZIP，可按 [scripts/Get-DeploymentPackages.ps1](scripts/Get-DeploymentPackages.ps1) 中的文件名直接放入 `packages/`，脚本会优先校验本地文件 SHA-256 并跳过下载。
-> - 注：上游默认下载地址为 `nightly.link` 托管的 GitHub Actions 构建产物，可能存在构建过期情况；若远端归档失效，可将校验匹配的本地包放入 `packages/` 后重新运行初始化。
+> **重复运行初始化**
 > - 重复运行初始化脚本会复用现有运行环境与账号会话盘；若你曾手动修改下载器生成的 `config.toml`，脚本会中止并提示保留副本，移开后再运行即可从模板重新生成。
 
 ### 4. 日常使用流程
@@ -203,8 +203,9 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 
 AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
 
+- [ ] **恢复无缓存的 Windows 首次安装**：首轮试用前，固定下载器源码版本并校验内容、锁定独立 Python 运行时与依赖，继续复用校验匹配的本地缓存，并在新路径和空库完成无账号自检。`wrapper-lite` 当前锁定构建预计在 2027-02-05 到期，将由维护者验证后备来源。
 - [ ] **单次提交完成下载、验收与入库**：合并当前的下载与验收两步操作，贴一次链接即自动完成下载、源规格核对、全曲解码校验与入库，统一呈现「已入库」「已在曲库」或具体失败/重试原因；支持查询临时失败后的续验重试、同专辑共享封面安全归档，以及直接定位成品目录（替代当前的简易命令行播放菜单）。
-- [ ] **透明的收藏信息、智能去重与跨区链接处理**：在同一结果视图中清晰展示歌手、曲名、专辑与发行版本、实测 ALAC 规格、链接地区与账号地区及验收结论；按「曲目 ID + 实际音质档位」（必要时核对已有文件完整性与音频内容）识别重复收藏，保留原有曲库标签并说明未重复落盘原因；解除外层脚本的国区硬编码以支持单账号处理跨区链接；整张专辑若遇个别仅提供有损流的曲目，明确报告部分完成（如 `9/10`）并列出缺曲，绝不静默降级。
+- [ ] **清晰来源、去重核对与跨区处理**：逐曲写清艺人、曲名、专辑/版本、实测 ALAC 规格，以及链接地区、账号地区和能确认的实际查询目录地区，首轮用国区单账号验证跨区链接。相同曲目 ID 加实际档位在核实原件后才跳过；若重复文件已落盘且规格相同，核对 PCM 一致后保留原件和标签，内容不同则标为待复核。已知仅有 AAC 时允许专辑按 `9/10` 等情况部分完成，与查询失败可重试明确区分。
 - [ ] **收拢首次上手体验，面向首轮真实试用**：整理从 GitHub 克隆、环境准备、首次 2FA 登录到首曲验真入库与按情境排错的清晰引导，让熟悉 GitHub 的 Windows 用户能够独立跑通整套流程。
 
 *首轮试用后的备选方向（暂不预先堆叠）*：诸如面向不支持 ALAC 设备/随身播放器的真无损 FLAC 校验导出、本地既有无损曲库批量体检或极简图形入口等能力，将完全基于真实使用反馈再决定是否排期。
