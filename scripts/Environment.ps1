@@ -2,6 +2,7 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $AppRoot = Join-Path $ProjectRoot 'app\amd-e1fc954b1dcb'
 $Python = Join-Path $AppRoot '.venv\python.exe'
 if (-not (Test-Path -LiteralPath $Python)) { throw 'The bundled Python runtime is missing. Run Setup-AMdownload.ps1 first.' }
+$env:PYTHONNOUSERSITE = '1'
 $FfmpegBin = & $Python -B "$PSScriptRoot\project_paths.py"
 if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the FFmpeg directory.' }
 $env:TEMP = Join-Path $ProjectRoot 'tmp'

@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Renamed the default downloader config template to `config/downloader.toml` and updated setup output messaging accordingly.
 - Sharpened project positioning, tool-selection guidance, and near-term roadmap in `README.md` and `README.zh-CN.md` to focus on Docker-free Windows ALAC archival and strict full-decode verification.
 
+### Fixed
+- Restored clean Windows setup for AppleMusicDecrypt using a verified source commit, standalone WinPython 3.12.10, and hash-locked dependencies. Setup continues to reuse working installations and verified legacy bundles. Source installs use the separate `wrapper-lite` backend for QEMU.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

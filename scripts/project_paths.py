@@ -33,7 +33,7 @@ def configure_environment():
         "TEMP": ROOT / "tmp", "TMP": ROOT / "tmp", "TMPDIR": ROOT / "tmp",
         "PIP_CACHE_DIR": ROOT / "cache" / "pip", "UV_CACHE_DIR": ROOT / "cache" / "uv",
         "XDG_CACHE_HOME": ROOT / "cache", "XDG_CONFIG_HOME": ROOT / "state" / "config",
-        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1",
     }.items()})
     os.environ["PATH"] = str(FFMPEG_BIN) + os.pathsep + os.environ.get("PATH", "")
 

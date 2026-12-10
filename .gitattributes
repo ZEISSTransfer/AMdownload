@@ -1,8 +1,11 @@
 * text=auto
+.gitattributes text eol=lf
 *.py text eol=lf
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
 *.toml text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
+config/applemusicdecrypt-source.sha256 text eol=lf
+config/applemusicdecrypt-requirements.lock.txt text eol=lf
 LICENSE text eol=lf

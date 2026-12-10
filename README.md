@@ -79,7 +79,7 @@ flowchart LR
 | --- | --- |
 | **OS** | Windows 10 / 11 x64 (WHPX recommended for fast VM boot; automatically falls back to TCG emulation if unavailable) |
 | **FFmpeg** | External Windows build containing `ffmpeg.exe`, `ffprobe.exe`, and `ffplay.exe` (tested baseline: **FFmpeg 9.0.2**), added to `PATH` or configured via `AMDOWNLOAD_FFMPEG_BIN` |
-| **Python** | **Not required separately** (bundled inside the pinned upstream downloader archive) |
+| **Python** | Setup installs pinned standalone WinPython 3.12.10 into `app/amd-e1fc954b1dcb/.venv` or reuses a verified legacy bundle. |
 | **Subscription** | An active Apple Music CN subscription capable of receiving 2FA verification codes |
 
 ---
@@ -107,16 +107,19 @@ Install a Windows FFmpeg build (baseline 9.0.2) that includes `ffmpeg.exe`, `ffp
 
 ### 3. Run Initial Setup
 
-> **Fresh-install notice:** As tested on 2026-12-04, the download URL for the pinned Windows downloader build (`AppleMusicDecrypt-Windows`) returns `404`, so fresh installations without a cached copy of that original ZIP will stop at this step. Existing installations continue to work normally. If you already have the matching original ZIP, place it in `packages/` using the filename listed in the [deployment package manifest](scripts/Get-DeploymentPackages.ps1) so setup can reuse it after SHA-256 verification. `wrapper-lite` is a separate dependency.
+Run setup from the project root in PowerShell.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.ps1
 ```
 
-Setup verifies and unpacks the pinned upstream archives, renders `config.toml` from [config/downloader.toml](config/downloader.toml), patches the local guest initramfs, and creates local working directories.
+On a fresh install, setup verifies each file in the pinned AppleMusicDecrypt source archive (`e1fc954b1dcb`), unpacks standalone WinPython 3.12.10, and checks SHA-256 hashes when installing pinned Python dependencies. No manual Python installation is needed. `wrapper-lite` remains a separate pinned dependency and supplies QEMU. Its current artifact expires on 2027-02-05.
 
-> **Re-running setup**
-> - Re-running setup preserves your existing installation and account disk. If you manually edited `app/.../config.toml`, move it aside before re-running to regenerate from the template.
+Setup then renders `config.toml` from the template, patches the local guest initramfs, and creates local working directories. [Default configuration template](config/downloader.toml)
+
+- **Re-running setup** preserves working installations and the account disk. If you manually edited `app/.../config.toml`, move it aside before re-running to regenerate it from the template.
+- **Cached packages** are automatically reused after verification. The legacy bundle is `packages/AppleMusicDecrypt-e1fc954b1dcb-Windows.zip`. Use `-AppleMusicDecryptMode Source` to select the source packages or `-AppleMusicDecryptMode Legacy` to require the verified legacy bundle.
+- **Setup failures** report the affected archive or Python step. Check the retained `.partial` file for download failures and `logs/setup-applemusicdecrypt-*.log` for Python installation and import details.
 
 ### 4. Daily Usage
 
@@ -145,10 +148,13 @@ Setup verifies and unpacks the pinned upstream archives, renders `config.toml` f
 AMdownload/
 ├── *.cmd                             # Root double-click launchers
 ├── config/
+│   ├── applemusicdecrypt-source.sha256     # Pinned source file hashes
+│   ├── applemusicdecrypt-requirements.lock.txt # Pinned Windows Python dependencies and hashes
 │   └── downloader.toml               # Default config template (renders @STAGING@ on setup)
 ├── scripts/
 │   ├── Setup-AMdownload.ps1          # One-command Windows bootstrap
-│   ├── Get-DeploymentPackages.ps1    # Pinned upstream commits, artifact URLs & SHA-256 manifest
+│   ├── Get-DeploymentPackages.ps1    # Download and verify pinned deployment packages
+│   ├── DeploymentPackages.ps1        # Package pins and shared archive verification
 │   ├── Expand-DeploymentPackages.ps1 # Path-safe archive extraction
 │   ├── prepare.py                    # Local config rendering & guest initramfs patching
 │   ├── project_paths.py              # Project-relative paths & FFmpeg resolution
@@ -189,7 +195,7 @@ See [SECURITY.md](SECURITY.md) for the full security model. In short:
 
 AMdownload is intentionally focused on **strict ALAC archival on Windows** rather than trying to become an all-in-one multi-format downloader or built-in music player. Near-term work focuses on completing a clean, single-submission archival loop ready for first-round real-world trials:
 
-- [ ] **Restore Windows setup on a clean machine**: Before the first trial, pin the downloader source revision and verify its contents, lock a standalone Python runtime and its dependencies, retain support for verified cached packages, and run account-free checks in a new location with an empty library. The currently pinned `wrapper-lite` build is expected to expire on 2027-02-05, and the maintainer will verify a fallback source.
+- [ ] **Verify a fallback for `wrapper-lite`** before the pinned artifact expires on 2027-02-05. Keep the verified cache available in the meantime. Complete account-free setup and self-checks in a clean Windows location, and test the archival workflow with synthetic audio in an empty library.
 - [ ] **Single-Submission Download, Verify & Import**: Combine downloading, source QA, full-track decode verification, and library import into one cohesive workflow—showing per-track outcomes (`imported`, `already in library`, or exact failure/retry state), supporting resumable validation after transient network errors, safely archiving shared album cover art, and opening the target folder directly (replacing the temporary CLI playback menu).
 - [ ] **Clear Provenance, Deduplication & Cross-Region Handling**: Show artist, title, album/edition, verified ALAC spec, link region, account region, and the storefront actually queried (when known) for each track, validating cross-region links with a single CN account in the first round. Skip same-ID, same-tier tracks only after verifying the original file; if a same-spec duplicate is already on disk, compare PCM to keep the original file and tags when they match, and mark differing content for review. Allow partial album completion (such as `9/10`) for tracks known to be AAC-only, clearly separated from retryable lookup failures.
 - [ ] **Streamlined First-Run Onboarding**: Polish the end-to-end path from GitHub clone to setup, initial 2FA login, first verified archive, and contextual troubleshooting so a new Windows user can follow the README independently.
@@ -203,10 +209,11 @@ AMdownload is intentionally focused on **strict ALAC archival on Windows** rathe
 | Component | Repository | Pinned Revision / Baseline | License |
 | --- | --- | --- | --- |
 | **AppleMusicDecrypt** | [WorldObservationLog/AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2) | `e1fc954b1dcb` | AGPL-3.0 |
+| **WinPython** | [winpython/winpython](https://github.com/winpython/winpython/releases/tag/16.6.20250620final) | `16.6.20250620final` / Python 3.12.10 | MIT |
 | **wrapper-lite** | [SyngUp/wrapper](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935) *(formerly WorldObservationLog/wrapper)* | `e51e370a6b06` | MIT |
 | **FFmpeg** | [FFmpeg](https://ffmpeg.org/) (`ffmpeg` / `ffprobe` / `ffplay`) | 9.0.2 baseline (external) | LGPL / GPL |
 
-Exact upstream commits, artifact IDs, and SHA-256 digests are pinned in [scripts/Get-DeploymentPackages.ps1](scripts/Get-DeploymentPackages.ps1).
+Upstream commits, release tags, artifact IDs, and archive SHA-256 digests are pinned in [scripts/DeploymentPackages.ps1](scripts/DeploymentPackages.ps1). The source file and Python dependency hashes are recorded in [config/applemusicdecrypt-source.sha256](config/applemusicdecrypt-source.sha256) and [config/applemusicdecrypt-requirements.lock.txt](config/applemusicdecrypt-requirements.lock.txt).
 
 ---
 

@@ -79,7 +79,7 @@ flowchart LR
 | --- | --- |
 | **操作系统** | Windows 10 / 11 x64（建议启用 Windows Hypervisor Platform / WHPX 以加速本地后端启动；未启用时将自动回退至 TCG 软件模拟） |
 | **FFmpeg** | 需单独安装包含 `ffmpeg.exe`、`ffprobe.exe`、`ffplay.exe` 的 Windows 版 FFmpeg（测试基线：**FFmpeg 9.0.2**），并将 `bin` 目录加入 `PATH` 或配置环境变量 `AMDOWNLOAD_FFMPEG_BIN` |
-| **Python 运行时** | **无需手动安装**（随固定版本的上游下载器安装包提供独立 `.venv`） |
+| **Python 运行时** | 初始化脚本将固定版本的独立 WinPython 3.12.10 安装到 `app/amd-e1fc954b1dcb/.venv`，或复用已通过校验的旧版安装包。 |
 | **Apple Music 订阅** | 有效的 Apple Music 中国大陆区订阅账号（需可接收 6 位双重认证验证码） |
 
 ---
@@ -108,22 +108,19 @@ cd AMdownload
 
 ### 3. 初始化运行环境
 
-> **新安装提示**：2026-12-04 实测，当前锁定的 Windows 下载器构建（`AppleMusicDecrypt-Windows`）下载地址返回 `404`，没有该原版 ZIP 缓存的新安装会在此中止。已有安装可照常使用；若持有匹配的原始 ZIP，可按[部署依赖清单](scripts/Get-DeploymentPackages.ps1)中的文件名放入 `packages/`，经 SHA-256 核验后复用。`wrapper-lite` 为独立依赖。
-
-在项目根目录打开 PowerShell，运行一键初始化脚本：
+在项目根目录打开 PowerShell，运行初始化脚本。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.ps1
 ```
 
-该脚本会自动完成：
-1. 下载并核对两份固定版本上游压缩包的 SHA-256；
-2. 安全解压运行环境至 `app/` 与 `backend/`；
-3. 根据 [config/downloader.toml](config/downloader.toml) 生成适配当前安装路径的本地配置文件；
-4. 修补本地 QEMU 后端的 initramfs 镜像并创建所需运行目录。
+首次安装时，脚本会逐文件核验固定版本 AppleMusicDecrypt（`e1fc954b1dcb`）的源码包，解压独立的 WinPython 3.12.10，并在安装锁定的 Python 依赖时校验 SHA-256。无需手动安装 Python。`wrapper-lite` 是单独锁定的依赖，由它提供 QEMU，当前构建产物将于 2027-02-05 到期。
 
-> **重复运行初始化**
-> - 重复运行初始化脚本会复用现有运行环境与账号会话盘；若你曾手动修改下载器生成的 `config.toml`，脚本会中止并提示保留副本，移开后再运行即可从模板重新生成。
+随后，脚本会根据模板生成 `config.toml`，修补本地虚拟机的 initramfs 镜像，并创建所需运行目录。[默认配置模板](config/downloader.toml)
+
+- **重复运行初始化**会复用可用的运行环境与账号会话盘。如果手动修改过 `app/.../config.toml`，请先移开该文件，再运行脚本从模板重新生成。
+- **缓存归档**通过校验后会自动复用。旧版安装包为 `packages/AppleMusicDecrypt-e1fc954b1dcb-Windows.zip`。使用 `-AppleMusicDecryptMode Source` 可选择源码安装，使用 `-AppleMusicDecryptMode Legacy` 则要求存在通过校验的旧版安装包。
+- **初始化失败**时会显示出错的归档或 Python 步骤。下载失败时可检查保留的 `.partial` 文件，Python 安装及导入详情见 `logs/setup-applemusicdecrypt-*.log`。
 
 ### 4. 日常使用流程
 
@@ -158,10 +155,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 AMdownload/
 ├── *.cmd                         # 根目录一键交互入口
 ├── config/
+│   ├── applemusicdecrypt-source.sha256     # 固定版本源码的逐文件哈希
+│   ├── applemusicdecrypt-requirements.lock.txt # 固定的 Windows Python 依赖及哈希
 │   └── downloader.toml           # 固定版下载器的默认配置模板（含 @STAGING@ 占位符）
 ├── scripts/
 │   ├── Setup-AMdownload.ps1      # 一键初始化入口
-│   ├── Get-DeploymentPackages.ps1# 固定上游提交、产物地址与 SHA-256 锁定清单
+│   ├── Get-DeploymentPackages.ps1 # 下载并核验固定版本的部署归档
+│   ├── DeploymentPackages.ps1    # 部署版本锁定信息与归档校验
 │   ├── Expand-DeploymentPackages.ps1 # 带路径安全检查的归档解压脚本
 │   ├── prepare.py                # 渲染本机配置与修补后端 initramfs
 │   ├── project_paths.py          # 项目相对路径与 FFmpeg 目录统一解析
@@ -203,7 +203,7 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 
 AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
 
-- [ ] **恢复无缓存的 Windows 首次安装**：首轮试用前，固定下载器源码版本并校验内容、锁定独立 Python 运行时与依赖，继续复用校验匹配的本地缓存，并在新路径和空库完成无账号自检。`wrapper-lite` 当前锁定构建预计在 2027-02-05 到期，将由维护者验证后备来源。
+- [ ] 在固定构建产物于 2027-02-05 到期前，**验证 `wrapper-lite` 的后备来源**。在此期间保留通过校验的缓存。完成无账号验证，包括在干净的 Windows 路径下运行初始化与自检，以及用合成音频验证空曲库的归档流程。
 - [ ] **单次提交完成下载、验收与入库**：合并当前的下载与验收两步操作，贴一次链接即自动完成下载、源规格核对、全曲解码校验与入库，统一呈现「已入库」「已在曲库」或具体失败/重试原因；支持查询临时失败后的续验重试、同专辑共享封面安全归档，以及直接定位成品目录（替代当前的简易命令行播放菜单）。
 - [ ] **清晰来源、去重核对与跨区处理**：逐曲写清艺人、曲名、专辑/版本、实测 ALAC 规格，以及链接地区、账号地区和能确认的实际查询目录地区，首轮用国区单账号验证跨区链接。相同曲目 ID 加实际档位在核实原件后才跳过；若重复文件已落盘且规格相同，核对 PCM 一致后保留原件和标签，内容不同则标为待复核。已知仅有 AAC 时允许专辑按 `9/10` 等情况部分完成，与查询失败可重试明确区分。
 - [ ] **收拢首次上手体验，面向首轮真实试用**：整理从 GitHub 克隆、环境准备、首次 2FA 登录到首曲验真入库与按情境排错的清晰引导，让熟悉 GitHub 的 Windows 用户能够独立跑通整套流程。
@@ -219,10 +219,11 @@ AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 
 | 组件 | 上游仓库 | 锁定版本 / 基线 | 许可证 |
 | --- | --- | --- | --- |
 | **AppleMusicDecrypt** | [WorldObservationLog/AppleMusicDecrypt](https://github.com/WorldObservationLog/AppleMusicDecrypt/tree/e1fc954b1dcbe300e2f731e8dc42899d050f22e2) | `e1fc954b1dcb` | AGPL-3.0 |
+| **WinPython** | [winpython/winpython](https://github.com/winpython/winpython/releases/tag/16.6.20250620final) | `16.6.20250620final` / Python 3.12.10 | MIT |
 | **wrapper-lite** | [SyngUp/wrapper](https://github.com/SyngUp/wrapper/tree/e51e370a6b0660ed9d722fff1add079098aeb935) *(原 WorldObservationLog/wrapper)* | `e51e370a6b06` | MIT |
 | **FFmpeg** | [FFmpeg](https://ffmpeg.org/)（`ffmpeg` / `ffprobe` / `ffplay`） | 9.0.2 基线（外部安装） | LGPL / GPL |
 
-完整的上游提交哈希、构建产物编号与 SHA-256 校验值记录在 [scripts/Get-DeploymentPackages.ps1](scripts/Get-DeploymentPackages.ps1)。
+上游提交哈希、发行标签、构建产物编号与归档 SHA-256 校验值记录在 [scripts/DeploymentPackages.ps1](scripts/DeploymentPackages.ps1)。源码文件及 Python 依赖的哈希分别记录在 [config/applemusicdecrypt-source.sha256](config/applemusicdecrypt-source.sha256) 和 [config/applemusicdecrypt-requirements.lock.txt](config/applemusicdecrypt-requirements.lock.txt)。
 
 ---
 
