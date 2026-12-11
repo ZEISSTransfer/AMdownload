@@ -2,7 +2,7 @@
 
 # AMdownload
 
-**面向 Windows 的免 Docker Apple Music 真 ALAC 无损下载、全曲完整性验收与本地曲库归档工具**
+**轻量化、可快速部署的 Windows Apple Music 真 ALAC 无损下载工具，每首歌入库前经 FFmpeg 全曲验真。**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#环境要求)

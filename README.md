@@ -2,7 +2,7 @@
 
 # AMdownload
 
-**A Windows-native, Docker-free Apple Music ALAC archival workflow with strict full-decode integrity verification and transparent local library indexing.**
+**Lightweight, quick-to-deploy Apple Music ALAC lossless downloader for Windows, with full-track FFmpeg verification.**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#prerequisites)
