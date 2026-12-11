@@ -155,7 +155,7 @@ def main(args):
                 if not was_running:
                     backend.stop()
     directory=ROOT/'reports'/'validation'
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True,exist_ok=True)
     index_path=ROOT/'reports'/'library-index.json'
     index=json.loads(index_path.read_text(encoding='utf-8')) if index_path.exists() else {}
     results=[]

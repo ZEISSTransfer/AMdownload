@@ -149,6 +149,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 | `Play-Library.cmd` | 从 `reports/library-index.json` 选择已入库曲目，通过 `ffplay` 离线播放 |
 | `Start-Backend.cmd` / `Stop-Backend.cmd` | 手动单独启动或优雅停止本地 QEMU 账号后端 |
 
+### 开发自检
+
+关闭后端后，在仓库根目录运行无账号合成曲库回归测试。
+
+```powershell
+.\app\amd-e1fc954b1dcb\.venv\python.exe -B .\scripts\verify_synthetic_library.py
+```
+
+测试使用本地 FFmpeg 验证两种 ALAC 规格入库、静音离线播放、异常文件隔离和防覆盖保护。结果以 JSON 输出，默认使用 D 盘 `tmp/` 下的隔离目录。可通过 `--work-dir` 指定 D 盘上的其他空目录，或通过 `--keep-temp` 保留成功的测试目录。失败时保留目录供排查。
+
+`scripts/smoke_check.py` 记录后端就绪状态及加速模式，并核对下载器在已登录和未登录时报告的账号状态。`scripts/check_quarantine.py` 支持在全新的项目根目录中验证无效容器的隔离流程。
+
 ### 仓库结构与运行时目录
 
 ```text

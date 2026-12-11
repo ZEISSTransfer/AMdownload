@@ -1,8 +1,9 @@
-"""Pre-login deployment checks. Never submits credentials or song requests."""
+"""Check deployment and wrapper account status without login or song requests."""
 import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import time
 
 from project_paths import APP, ROOT, configure_environment
+import backend
 
 configure_environment()
 sys.path.insert(0, str(APP))
@@ -35,11 +37,25 @@ for module in dependencies:
     importlib.import_module(module)
 checks["dependency_imports"] = True
 
+status = backend.status()
+account_regions = status["regions"]
 result = subprocess.run([sys.executable, "-B", "main.py", "--legacy-ui"], input="status\nexit\n",
                         text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=45)
 output = result.stdout + result.stderr
-checks["downloader_started"] = "Regions available on wrapper instance" in output
-checks["no_account_confirmed"] = "no available account" in output
+regions_line = re.search(r"Regions available on wrapper instance:[^\S\r\n]*([^\r\n]*)", output)
+reported_regions = (
+    [region for region in map(str.strip, regions_line[1].split(",")) if region] if regions_line else []
+)
+account_state = "backend_unavailable"
+checks["account_status_confirmed"] = False
+if status["running"] and status["ready"]:
+    account_state = "logged_in" if account_regions else "unauthenticated"
+    checks["account_status_confirmed"] = (
+        regions_line is not None
+        and reported_regions == account_regions
+        and ("no available account" in output) == (not account_regions)
+    )
+checks["downloader_started"] = regions_line is not None
 checks["downloader_exited_cleanly"] = result.returncode == 0 and "Exit." in output
 checks["no_missing_ffmpeg_warning"] = "ffmpeg was not found" not in output
 checks["no_traceback"] = "Traceback (most recent call last)" not in output
@@ -49,16 +65,22 @@ report = {
     "python": sys.version.split()[0],
     "ffmpeg": shutil.which("ffmpeg"),
     "ffprobe": shutil.which("ffprobe"),
+    "backend_accelerator": status["accelerator"],
+    "account_state": account_state,
+    "account_regions": account_regions,
+    "reported_regions": reported_regions,
+    "backend_running": status["running"],
+    "backend_ready": status["ready"],
     "checks": checks,
     "all_passed": all(checks.values()),
     "music_downloaded": False,
     "account_login_attempted": False,
     "song_validation_pending": True,
 }
+(ROOT / "reports").mkdir(parents=True, exist_ok=True)
 (ROOT / "reports" / "smoke-check.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+# Avoid saving raw output to disk because it may contain public developer tokens/URLs.
 if not report["all_passed"]:
-    # Before any login the output cannot contain account credentials; still avoid
-    # persisting raw output because it may contain public developer tokens/URLs.
     print(output[-6000:])
 print(json.dumps(report, indent=2))
 raise SystemExit(0 if report["all_passed"] else 1)

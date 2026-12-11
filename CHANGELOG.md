@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Account-free synthetic library regression (`scripts/verify_synthetic_library.py`) covering two ALAC import tiers, muted offline playback, quarantine, and overwrite protection in an isolated D-drive directory.
 - Rewritten bilingual documentation (`README.md` in English as primary, `README.zh-CN.md` in Simplified Chinese) with architecture diagram, security model, troubleshooting notes, and project roadmap.
 - GNU Affero General Public License v3.0 (`LICENSE`).
 - Open-source community files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and GitHub Issue / Pull Request templates).
@@ -16,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Sharpened project positioning, tool-selection guidance, and near-term roadmap in `README.md` and `README.zh-CN.md` to focus on Docker-free Windows ALAC archival and strict full-decode verification.
 
 ### Fixed
+- Smoke checks now record backend readiness and acceleration and verify account status for signed-in and unauthenticated sessions.
+- Quarantine checks and validation reports now create missing parent directories for fresh project roots.
 - Restored clean Windows setup for AppleMusicDecrypt using a verified source commit, standalone WinPython 3.12.10, and hash-locked dependencies. Setup continues to reuse working installations and verified legacy bundles. Source installs use the separate `wrapper-lite` backend for QEMU.
 
 ## [0.1.0] - 2026-12-02

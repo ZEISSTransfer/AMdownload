@@ -142,6 +142,18 @@ Setup then renders `config.toml` from the template, patches the local guest init
 | `Play-Library.cmd` | Offline menu for playing validated tracks via `ffplay` |
 | `Start-Backend.cmd` / `Stop-Backend.cmd` | Manually start or cleanly stop the local QEMU backend |
 
+### Development Checks
+
+Run the account-free synthetic library regression from the repository root with the backend stopped.
+
+```powershell
+.\app\amd-e1fc954b1dcb\.venv\python.exe -B .\scripts\verify_synthetic_library.py
+```
+
+The regression uses local FFmpeg to check two ALAC import tiers, muted offline playback, quarantine, and overwrite protection. It prints JSON and uses an isolated directory under `tmp/` on drive D. Use `--work-dir` to select another empty directory on drive D or `--keep-temp` to retain a successful run. Failed runs are retained for diagnosis.
+
+`scripts/smoke_check.py` records backend readiness and acceleration and verifies the downloader's account status for both signed-in and unauthenticated sessions. `scripts/check_quarantine.py` can verify invalid-container quarantine in a fresh project root.
+
 ### Repository & Runtime Layout
 
 ```text
