@@ -16,7 +16,8 @@ import httpx
 sys.dont_write_bytecode = True
 
 from pipeline import PipelineRunner
-from pipeline_source import TrackNotFoundError, UnsupportedLinkError, UpstreamSession
+from pipeline_source import (TrackNotFoundError, UnsupportedLinkError, UpstreamSession, guard_web_requests,
+                             inspect_catalog_track)
 from project_paths import scoped
 from validate_audio import QualityReferenceError
 from verify_synthetic_library import cleanup_work_dir, create_work_dir, make_audio, require
@@ -40,6 +41,11 @@ class Catalog:
 
     def __init__(self):
         self.public = []
+        self.regions = ["cn"]
+        self.song_checks = []
+        self.statuses = {}
+        self.headers = {"jp": "ja", "us": "en-US"}
+        self.manifest_status = 200
 
     def respond(self, request):
         host, path = request.url.host, request.url.path
@@ -56,11 +62,11 @@ class Catalog:
                 dest = "https://outside.invalid/path"
             return httpx.Response(302, headers={"Location": dest})
         if path == "/status":
-            return httpx.Response(200, json={"code": 0, "data": {"regions": ["cn"]}})
+            return httpx.Response(200, json={"code": 0, "data": {"regions": self.regions}})
         if path == "/m3u8":
             return httpx.Response(200, json={"code": 0, "data": {"m3u8": "https://cdn.invalid/master.m3u8"}})
         if path == "/master.m3u8":
-            return httpx.Response(200, text=MASTER)
+            return httpx.Response(self.manifest_status, text=MASTER)
         if path == "/media.m3u8":
             return httpx.Response(200, text=MEDIA)
         if path == "/cover.jpg":
@@ -75,6 +81,30 @@ class Catalog:
         attr = {"name": "Fixture", "artistName": "Test", "albumName": "Album", "trackNumber": 1,
                 "discNumber": 1, "durationInMillis": 2000, "artwork": {"url": "https://cdn.invalid/cover.jpg"}}
         if "/songs/" in path:
+            region = path.split("/")[3]
+            self.song_checks.append((request.method, region, request.url.params.get("l")))
+            if self.mode == "regional":
+                status = self.statuses.get((request.method, region), 200)
+                if status == "empty":
+                    return httpx.Response(200, json={"data": []})
+                if status == "missing_relationships":
+                    return httpx.Response(200, json={"data": [{"id": identifier, "attributes": attr, "relationships": None}]},
+                                          headers={"Content-Language": "en-US"})
+                if request.method == "HEAD" or status != 200:
+                    return httpx.Response(status)
+                title, artist, album_name = (("光 (Remastered 2018)", "宇多田 ヒカル", "初恋 - EP") if region == "jp"
+                                             else ("Hikari (Remastered 2018)", "Hikaru Utada", "First Love - EP"))
+                attr.update(name=title, artistName=artist, albumName=album_name, genreNames=["J-Pop"], trackNumber=3,
+                            releaseDate="2018-11-06", isrc="JPABC1800001", isAppleDigitalMaster=True, audioLocale="ja",
+                            composerName="作曲者", contentRating="clean", hasLyrics=True, hasTimeSyncedLyrics=True,
+                            extendedAssetUrls={"enhancedHls": "https://cdn.invalid/media.m3u8?sig=private"})
+                album = {"artistName": artist, "releaseDate": "2018-11-07", "trackCount": 9, "isSingle": False,
+                         "isCompilation": True, "recordLabel": "Fixture Records", "upc": "0043210123456",
+                         "copyright": "© Fixture"}
+                links = {"albums": {"data": [{"id": "100", "attributes": album}]}, "artists": {"data": [{"id": "123"}]}}
+                headers = {"Content-Language": self.headers[region]} if region in self.headers else {}
+                return httpx.Response(200, json={"data": [{"id": identifier, "attributes": attr, "relationships": links}]},
+                                      headers=headers)
             attr["hasLyrics"] = identifier == "910000003"
             album = "999" if self.mode == "mixed" and identifier == SONG else "100"
             links = {"albums": {"data": [{"id": album, "attributes": {"artistName": "Test"}}]},
@@ -100,8 +130,8 @@ class Catalog:
 def expect(exception, operation):
     try:
         operation()
-    except exception:
-        return
+    except exception as error:
+        return error
     raise AssertionError(f"Expected {exception.__name__}")
 
 
@@ -151,6 +181,165 @@ def sessions_and_catalog(root, catalog):
         second.close()
 
 
+def regional_catalog_provenance(root, catalog):
+    catalog.mode = "regional"
+    session = UpstreamSession(root=root)
+    try:
+        regions = session.get_account_regions()
+        result = session.inspect_track_quality(SONG, "jp", "zh-Hans-CN", regions)
+        cached = session.ripper._song_info_cache[SONG, "jp", "zh-Hans-CN"]
+        require(session._run(session.ripper._get_song_info_cached(SONG, "jp", "zh-Hans-CN"), 5) is cached,
+                "The ripper did not use the exact inspected song object.")
+        require(result["catalog_region"] == "jp" and result["availability_region"] == "cn" and result["cross_region"]
+                and result["lookup_checks"] == {"jp": 200, "cn": 200}
+                and catalog.song_checks[-2:] == [("GET", "jp", "zh-Hans-CN"), ("HEAD", "cn", None)],
+                "The real adapter did not verify availability against the account catalog.")
+        require(result["requested_language"] == "zh-Hans-CN" and result["catalog_default_language"] == "ja"
+                and result["catalog_language_supported"] is False and result["response_content_language"] == "ja"
+                and result["returned_language"] == "ja" and result["returned_language_basis"] == "content_language"
+                and result["language_fallback"] is True and session.api._catalog_content_languages[("jp", SONG)] == "ja",
+                "The catalog response language was not recorded as header evidence.")
+        require(result["returned_labels"]["title"] == "光 (Remastered 2018)" and result["album_artist"] == "宇多田 ヒカル"
+                and result["album_id"] == "100" and result["album_release_date"] == "2018-11-07"
+                and result["track_number"] == 3 and result["track_count"] == 9
+                and result["edition_markers"] == ["Remastered 2018", "EP", "Compilation"]
+                and result["has_artwork"] and result["has_time_synced_lyrics"] and result["is_apple_digital_master"]
+                and result["upc"] == "0043210123456" and result["signed_urls_saved"] is False
+                and "https://" not in json.dumps(result), "Rich catalog data was lost or leaked a URL.")
+
+        catalog.headers["jp"] = "ja, en-US"
+        unknown = session.inspect_track_quality(SONG, "jp", "en-US", regions)
+        require(("jp", SONG) not in session.api._catalog_content_languages and unknown["returned_language"] is None
+                and unknown["catalog_language_supported"] is True, "An invalid header reused previous language evidence.")
+        catalog.headers["jp"] = "ja"
+
+        for status, error_type, reason in ((404, TrackNotFoundError, "unavailable_in_account_region"),
+                                            (429, QualityReferenceError, "quality_lookup_failed"),
+                                            (503, QualityReferenceError, "quality_lookup_failed")):
+            catalog.statuses[("HEAD", "cn")] = status
+            error = expect(error_type, lambda: session.inspect_track_quality(SONG, "us", "zh-Hans-CN", regions))
+            details = error.lookup_details
+            require(error.reason == reason and details["lookup_stage"] == "account_catalog"
+                    and details["checked_regions"] == {"us": 200, "cn": status}
+                    and details["catalog_preview"]["title"] == "Hikari (Remastered 2018)"
+                    and details["catalog_preview"]["returned_language"] == "en-US"
+                    and "https://" not in json.dumps(details), "A failed account check lost its safe catalog preview.")
+        catalog.statuses[("GET", "us")] = 404
+        error = expect(TrackNotFoundError, lambda: session.inspect_track_quality(SONG, "us", "en-US", regions))
+        require(error.reason == "not_found_in_link_catalog" and error.lookup_details["lookup_stage"] == "link_catalog"
+                and error.lookup_details["checked_regions"] == {"us": 404}
+                and error.lookup_details["source"]["returned_language"] is None
+                and "catalog_preview" not in error.lookup_details, "Link absence reused old catalog evidence.")
+        catalog.statuses[("GET", "us")] = "empty"
+        error = expect(TrackNotFoundError, lambda: session.inspect_track_quality(SONG, "us", "en-US", regions))
+        require(error.lookup_details["lookup_checks"] == {"us": "empty"} and not error.lookup_details["source"]["returned_labels"],
+                "An empty HTTP 200 response became a successful lookup.")
+        catalog.statuses[("GET", "us")] = "missing_relationships"
+        error = expect(QualityReferenceError, lambda: session.inspect_track_quality(SONG, "us", "en-US", regions))
+        require(error.lookup_details["lookup_checks"] == {"us": 200}
+                and error.lookup_details["catalog_preview"]["title"] == "Fixture",
+                "Pinned parser rejection lost the original HTTP status or safe preview.")
+        catalog.statuses.clear()
+        catalog.manifest_status = 503
+        error = expect(QualityReferenceError, lambda: session.inspect_track_quality(SONG, "jp", "ja", regions))
+        require(error.reason == "quality_lookup_failed" and error.lookup_details["lookup_stage"] == "manifest"
+                and error.lookup_details["source"]["availability_region"] == "cn"
+                and error.lookup_details["catalog_preview"]["title"] == "光 (Remastered 2018)",
+                "The manifest failure lost the verified catalog and account evidence.")
+    finally:
+        session.close()
+        catalog.statuses.clear()
+        catalog.manifest_status = 200
+
+
+def concurrent_catalog_evidence(root, catalog):
+    from types import SimpleNamespace
+
+    async def exercise():
+        first = asyncio.Event()
+        second = asyncio.Event()
+        endpoint = f"https://amp-api.music.apple.com/v1/catalog/jp/songs/{SONG}"
+
+        async def request(method, url, *, lang):
+            if lang == "timeout":
+                raise httpx.ReadTimeout("fixture")
+            return httpx.Response(429 if lang == "error" else 200, request=httpx.Request(method, url),
+                                  headers={"Content-Language": lang})
+
+        async def song(identifier, region, lang):
+            await api._request("GET", endpoint, lang=lang)
+            if lang == "ja":
+                first.set()
+                await second.wait()
+            else:
+                second.set()
+            return {"attributes": {"name": lang, "artistName": "Artist", "durationInMillis": 2000},
+                    "relationships": None if lang == "ja" else {"albums": {"data": []}}}
+
+        async def unavailable(identifier):
+            raise OSError("no manifest")
+
+        async def inspect(lang):
+            if lang != "ja":
+                await first.wait()
+            try:
+                await inspect_catalog_track(api, wrapper, SONG, "JP", lang, ["JP"], None)
+            except QualityReferenceError as error:
+                return error.lookup_details["catalog_preview"]
+
+        api = SimpleNamespace(_request=request, get_song_info=song)
+        wrapper = SimpleNamespace(m3u8=unavailable)
+        guard_web_requests(api)
+        guard_web_requests(api)
+        previews = await asyncio.gather(inspect("ja"), inspect("en-US"))
+        require([(p["title"], p["response_content_language"]) for p in previews] == [("ja", "ja"), ("en-US", "en-US")],
+                "Concurrent queries shared a header or failed to read dictionary metadata.")
+        try:
+            await api._request("GET", endpoint, lang="error")
+        except httpx.HTTPStatusError as error:
+            require(error.response.status_code == 429 and not api._catalog_content_languages
+                    and not api._catalog_song_statuses, "A rejected query retained stale evidence.")
+        else:
+            raise AssertionError("HTTP rejection was swallowed")
+        try:
+            await inspect_catalog_track(api, wrapper, SONG, "jp", "timeout", ["jp"], None)
+        except QualityReferenceError as error:
+            require(error.lookup_details["lookup_checks"] == {"jp": "timeout"} and "catalog_preview" not in error.lookup_details,
+                    "Network failure retained stale labels or became not-found.")
+        else:
+            raise AssertionError("Transport timeout was swallowed")
+
+    asyncio.run(exercise())
+
+
+def standalone_music_qa_storefronts(root, catalog):
+    from music_qa import inspect
+
+    catalog.mode = "regional"
+    catalog.regions = ["jp"]
+    session = UpstreamSession(root=root)
+    try:
+        require(session.get_account_regions() == ["jp"], "The adapter discarded a non-CN wrapper session.")
+        with redirect_stdout(io.StringIO()) as output:
+            local = session._run(inspect(SONG, root=root), timeout=15)
+            require(local["storefront"] == local["availability_region"] == "jp" and local["account_regions"] == ["jp"]
+                    and local["cross_region"] is False and local["lookup_checks"] == {"jp": 200},
+                    "Standalone QA did not default to the first account storefront.")
+            cross = session._run(inspect(SONG, storefront="US", language="en-US", root=root), timeout=15)
+        require(cross["cross_region"] is True and cross["storefront"] == "us" and cross["availability_region"] == "jp"
+                and cross["lookup_checks"] == {"us": 200, "jp": 200} and cross["returned_language"] == "en-US"
+                and catalog.song_checks[-2:] == [("GET", "us", "en-US"), ("HEAD", "jp", None)],
+                "Standalone QA ignored an explicit storefront or skipped its account verification.")
+        report = root / "reports" / "quality" / f"{SONG}.json"
+        require(json.loads(report.read_text(encoding="utf-8")) == cross and json.loads(output.getvalue().splitlines()[1]) == cross
+                and local["signed_urls_saved"] is cross["signed_urls_saved"] is False
+                and not any(secret in output.getvalue() for secret in ("https://", "Bearer", "eyJfixture")),
+                "The standalone QA output and report differed or exposed a private field.")
+    finally:
+        session.close()
+        catalog.regions = ["cn"]
+
+
 def album_boundary(root, catalog):
     from src import rip
     from src.config import Config
@@ -188,12 +377,15 @@ def album_boundary(root, catalog):
         await rip.run_sync(rip.finalize_and_verify, str(part), str(final), task.metadata, "alac", task.logger)
 
     directory = str(root / "staging" / "{album_artist}" / "{album}")
+    catalog.song_checks.clear()
     with (PipelineRunner(root=root, session_factory=lambda: session, backend_controller=OfflineBackend()) as runner,
           patch.multiple(config, dirPathFormat=directory, playlistDirPathFormat=directory, saveCover=True,
                          coverFormat="jpg", streamDecrypt=True, saveLyrics=True, lyricsFormat="ttml"),
           patch.object(session.ripper, "_rip_song_stream", synthetic_stream), patch.object(Path, "write_bytes", fail_cover),
           patch.object(Path, "write_text", fail_lyrics)):
         task = runner.submit_url("https://music.apple.com/cn/album/100")
+        require(catalog.song_checks == [("GET", "cn", task["requested_language"])] * 3,
+                "Download did not reuse the inspected song cache entries.")
         require(config.dirPathFormat == directory, "The adapter leaked its temporary directory")
     first, second, third = task["tracks"]
     require(first.get("reason") == "download_metadata_failed" and first["status"] == "retryable"
@@ -285,6 +477,9 @@ def main():
               patch.object(httpx.AsyncClient, "_transport_for_url", return_value=transport),
               patch.object(socket.socket, "connect", local_socketpair)):
             for name, check, arg in (("sessions_catalog_and_limits", sessions_and_catalog, catalog),
+                                     ("regional_catalog_provenance", regional_catalog_provenance, catalog),
+                                     ("concurrent_catalog_evidence", concurrent_catalog_evidence, catalog),
+                                     ("standalone_music_qa_storefronts", standalone_music_qa_storefronts, catalog),
                                      ("album_metadata_and_sidecar", album_boundary, catalog),
                                      ("legacy_logging_and_scope", diagnostic_ui, True),
                                      ("tui_logging_and_scope", diagnostic_ui, False)):

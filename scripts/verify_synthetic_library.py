@@ -169,6 +169,24 @@ def make_audio(root, song_id, *, seconds=5, spec=STANDARD, frequency=440, codec=
     return path
 
 
+def add_rich_tags(root, path, *, title, artist, album):
+    from mutagen.mp4 import MP4, MP4Cover
+
+    cover = path.with_name("cover.png")
+    ffmpeg(root, "-f", "lavfi", "-i", "color=c=navy:s=32x32", "-frames:v", "1", "-update", "1", str(cover))
+    media = MP4(path)
+    media.update({"©nam": [title], "©ART": [artist], "©alb": [album], "aART": ["Album Artist"],
+                  "trkn": [(3, 9)], "disk": [(2, 2)], "©day": ["2018-11-07"], "purd": ["2018-11-06"],
+                  "©gen": ["J-Pop"], "©wrt": ["作曲者"], "©pub": ["Fixture Records"], "cprt": ["© Fixture"],
+                  "plID": [910000100], "atID": [910000500], "rtng": [2],
+                  "----:com.apple.iTunes:ISRC": [b"JPABC1800001"], "----:com.apple.iTunes:BARCODE": [b"0043210123456"],
+                  "covr": [MP4Cover(cover.read_bytes(), imageformat=MP4Cover.FORMAT_PNG)],
+                  "©lyr": ["歌詞 · lyrics\nLine 2"]})
+    media.save()
+    path.with_suffix(".lrc").write_text("[00:00.00]合成歌詞\n", encoding="utf-8")
+    return cover
+
+
 def write_quality(root, path, song_id, spec):
     duration = float(run(root, [str(FFMPEG_BIN / "ffprobe.exe"), "-v", "error",
                                "-protocol_whitelist", "file,pipe", "-select_streams", "a:0",
@@ -487,6 +505,115 @@ def verify_sidecar_failure(root):
     return {"song_id": song_id, "audio_location_reported": True, "lyrics_recovered": True}
 
 
+def verify_rich_tag_inspection(root):
+    song_id = "900000013"
+    path = make_audio(root, song_id, seconds=2)
+    quality = write_quality(root, path, song_id, STANDARD)
+    minimal = validate_audio.check(path, root=root, quality_data=quality)
+    require(minimal["tag_warnings"] == [], "A minimal catalog reference produced advisory warnings.")
+    missing = validate_audio.check(path, root=root, quality_data={**quality, "has_artwork": True, "has_lyrics": True})
+    require_accepted(missing, song_id)
+    require(missing["tag_warnings"] == ["Cover missing (catalog lists artwork)", "Lyrics missing (catalog lists lyrics)"],
+            "Expected cover and lyrics gaps were not reported.")
+
+    metadata = {"title": "光 (Remastered 2018) (feat. Guest)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"}
+    cover = add_rich_tags(root, path, **metadata)
+    quality.update(metadata, album_artist="Album Artist", disc_number=2, track_number=4, track_count=18,
+                   release_date="2018-11-06", album_release_date="2018-11-07", record_label="Fixture Records",
+                   isrc="JPABC1800002", has_artwork=True, has_time_synced_lyrics=True)
+    quality["selected_alac"]["media_url"] = "https://cdn.invalid/private-stream.m3u8?sig=fixture"
+    record = validate_audio.validate_staged_file(path, root=root, quality_data=quality)
+    require_accepted(record, song_id)
+    require(record["metadata"] == metadata, "Rich tags expanded Stage 0 metadata.")
+    tags, assets = record["tags"], record["assets"]
+    expected_tags = {**metadata, "album_artist": "Album Artist", "track_number": 3, "track_count": 9,
+                     "disc_number": 2, "disc_count": 2, "album_release_date": "2018-11-07", "purchase_date": "2018-11-06",
+                     "genre_names": ["J-Pop"], "composer": "作曲者", "record_label": "Fixture Records", "copyright": "© Fixture",
+                     "song_id": song_id, "album_id": "910000100", "artist_id": "910000500", "rating": 2,
+                     "content_rating": "clean", "isrc": "JPABC1800001", "upc": "0043210123456",
+                     "edition_markers": ["Remastered 2018", "EP"], "edition": "Remastered 2018 / EP"}
+    require(all(tags.get(key) == value for key, value in expected_tags.items()), "MP4 tags or edition cues were lost.")
+    destination = Path(record["library_path"])
+    require(assets["cover"]["embedded"] == [{"format": "png", "bytes": cover.stat().st_size}]
+            and assets["cover"]["sidecars"][0]["file"] == str(destination.with_name("cover.png"))
+            and assets["lyrics"]["embedded"] == {"present": True, "characters": len("歌詞 · lyrics\nLine 2")}
+            and assets["lyrics"]["sidecars"][0]["file"] == str(destination.with_suffix(".lrc")),
+            "Embedded assets or destination sidecars were not inspected.")
+    require(record["tag_warnings"] == ["Track number differs (file 3, catalog 4)",
+                                       "ISRC differs (file JPABC1800001, catalog JPABC1800002)"],
+            "Advisory tag audit missed a conflict or compared per-disc and album totals.")
+    require(record["signed_urls_saved"] is False and "https://" not in json.dumps(record)
+            and "Line 2" not in json.dumps(record), "Validation output included a media URL or embedded lyrics content.")
+    entry = read_json(root / "reports" / "library-index.json")[song_id]
+    require(set(entry) == {"file", "sha256", "metadata", "audio", "validated_at_utc"} and entry["metadata"] == metadata,
+            "Rich tags changed the standalone index shape.")
+    before = library_snapshot(root)
+    inspected = validate_audio.inspect_library_artifact(destination, root=root)
+    require(inspected["tags"] == tags and inspected["assets"] == assets and library_snapshot(root) == before,
+            "Read-only library inspection changed the artifact or index.")
+    return {"validation_checks": 14, "warnings": len(record["tag_warnings"]), "standalone_index_keys": len(entry)}
+
+
+def verify_unusual_atoms_and_scope(root):
+    from mutagen.mp4 import MP4Cover
+    from unittest.mock import patch
+
+    song_id = "900000014"
+    path = make_audio(root, song_id, seconds=2)
+    quality = write_quality(root, path, song_id, STANDARD)
+    atoms = dict(validate_audio._mp4_tags(path))
+    atoms.update({"trkn": [()], "disk": [(2, 0)], "covr": [None, MP4Cover(b"abc", imageformat=42)],
+                  "©lyr": None, "rtng": [[]], "plID": None, "©gen": [None, "Pop"], "©pub": [None],
+                  "----:com.apple.iTunes:ISRC": [b"\xffabc"], "aART": ["Bearer private"]})
+    with patch.object(validate_audio, "_mp4_tags", return_value=atoms):
+        record = validate_audio.check(path, root=root, quality_data=quality)
+        require_accepted(record, song_id)
+        tags = record["tags"]
+        require(tags["disc_number"] == 2 and "disc_count" not in tags and "track_number" not in tags
+                and tags["isrc"] == "\ufffdabc" and tags["embedded_cover"] == [{"format": "unknown", "bytes": 3}]
+                and not tags["embedded_lyrics"]["present"] and "private" not in json.dumps(record),
+                "A malformed optional atom affected strict validation or leaked a credential.")
+        from music_qa import report_fields
+        atoms["©nam"] = ["Song https://private.invalid/one"]
+        reference = report_fields({**quality, "title": atoms["©nam"][0]})
+        require("private.invalid" not in json.dumps(reference) and validate_audio.check(
+            path, root=root, quality_data=reference)["passed"], "Redaction caused a false title mismatch.")
+        atoms["©nam"] = ["Song https://private.invalid/two"]
+        require(not validate_audio.check(path, root=root, quality_data=reference)["checks"]["title_matches_catalog"],
+                "Distinct titles collapsed into the same redacted label.")
+        dest = validate_audio.move_audio_only(path, root / "library", root=root)
+        atoms.update(trkn=[None], disk=[(None, None)], covr=None)
+        inspected = validate_audio.inspect_library_artifact(dest, root=root)
+        require(not inspected["tags"]["embedded_cover"] and "disc_number" not in inspected["tags"],
+                "Malformed file tags broke read-only inspection.")
+    library = root / "library"
+    (dest.parent / "cover.m4a").touch()
+    assets = validate_audio.inspect_sidecar_assets(dest, library, root=root)
+    require(not any(item["format"] == "m4a" for item in assets["cover"]["sidecars"]), "Audio was reported as artwork.")
+    invalid = [library / ".." / "outside.m4a"]
+    if os.name == "nt":
+        import _winapi
+        from project_paths import scoped_files
+        junction = library / "redirect"
+        _winapi.CreateJunction(str(root / "staging"), str(junction))
+        try:
+            list(scoped_files(library, "*.m4a", root=root))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Recursive enumeration followed a foreign junction")
+        invalid.extend((junction / path.name, Path(str(dest) + ":stream")))
+    for outside in invalid:
+        for inspect in (validate_audio.inspect_library_artifact,
+                        lambda p, root: validate_audio.inspect_sidecar_assets(p, library, root=root)):
+            try:
+                inspect(outside, root=root)
+            except ValueError:
+                continue
+            raise AssertionError("Inspection accepted an out-of-scope path")
+    return {"malformed_atoms": True, "blocked_paths": len(invalid)}
+
+
 def exercise(root, cases):
     def case(name, check, *args, **kwargs):
         try:
@@ -512,6 +639,8 @@ def exercise(root, cases):
     case("half_import_index_recovery", verify_half_import)
     case("legacy_index_compatibility", verify_legacy_index)
     case("sidecar_failure_reports_audio_location", verify_sidecar_failure)
+    case("rich_tags_assets_and_advisory_audit", verify_rich_tag_inspection)
+    case("unusual_atoms_and_scope", verify_unusual_atoms_and_scope)
 
 
 def cleanup_work_dir(work_dir):

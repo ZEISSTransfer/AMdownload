@@ -17,6 +17,8 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 
 import backend
+from catalog_metadata import (build_source_info, default_language_for_regions, extract_edition_markers, normalize_regions,
+                              resolve_catalog_language, storefront_languages, validate_language_tag)
 import library_index
 import pipeline as cli
 from pipeline import DownloadOutcome, PipelineRunner, ResolvedTarget, TrackNotFoundError, TrackSpec, UpstreamSession
@@ -26,8 +28,8 @@ from project_paths import FFMPEG_BIN, require_tools, scoped
 from workspace_lock import LockBusyError, workspace_lock
 from task_store import ActiveInstanceError, RunLock, load_task_record, task_record_path
 import validate_audio as validation
-from verify_synthetic_library import (STANDARD, STANDARD_ID, cleanup_work_dir, copy_scripts, create_work_dir,
-                                     make_audio, read_json, require, require_backend_stopped, run, run_script,
+from verify_synthetic_library import (STANDARD, STANDARD_ID, add_rich_tags, cleanup_work_dir, copy_scripts, create_work_dir,
+                                     library_snapshot, make_audio, read_json, require, require_backend_stopped, run, run_script,
                                      seed_legacy_index, sha256, write_quality)
 
 SONG = "910000001"
@@ -78,7 +80,7 @@ class FakeBackend:
 class FakeSession:
     language = "zh-Hans-CN"
 
-    def __init__(self, root):
+    def __init__(self, root, *, regions=None):
         self.root = root
         self.fixtures = {}
         self.qualities = {}
@@ -90,6 +92,7 @@ class FakeSession:
         self.target_tracks = None
         self.download_status = "done"
         self.extras = None
+        self.regions = ["cn"] if regions is None else regions
 
     def fixture(self, song_id=SONG, *, seconds=2, codec="alac", truncated=False):
         media = self.root / "fixtures"
@@ -103,7 +106,7 @@ class FakeSession:
         return path
 
     def get_account_regions(self):
-        return ["cn"]
+        return self.regions
 
     def resolve_url(self, raw_url):
         self.resolve_calls.append(raw_url)
@@ -116,7 +119,7 @@ class FakeSession:
         quality = self.qualities[song_id]
         if isinstance(quality, Exception):
             raise quality
-        return {**deepcopy(quality), "link_region": storefront, "catalog_region": storefront,
+        return {**deepcopy(quality), "storefront": storefront, "link_region": storefront, "catalog_region": storefront,
                 "account_regions": account_regions, "account_region": account_regions[0], "requested_language": language}
 
     def download_track(self, track, *, language, quality):
@@ -227,6 +230,212 @@ def repeated_submission_independent_records(root):
     return {"records": 2, "downloads": 1}
 
 
+def storefront_language_and_edition_rules(root):
+    absent = root / "assets" / "storefronts.json"
+    require(storefront_languages("JP", storefronts_path=absent) == ("ja", ("ja", "en-US"))
+            and storefront_languages("GB", storefronts_path=absent) == ("en-GB", ("en-GB",)),
+            "An isolated deployment could not resolve default storefront languages.")
+    supported = resolve_catalog_language("jp", "en-US", storefronts_path=absent)
+    inferred = resolve_catalog_language("jp", "zh-Hans-CN", response_content_language="ja, en-US",
+                                        storefronts_path=absent)
+    header = resolve_catalog_language("jp", "zh-Hans-CN", response_content_language="en-US", storefronts_path=absent)
+    require(supported["catalog_language_supported"] is True and supported["returned_language"] is None
+            and inferred["response_content_language"] is None and inferred["returned_language"] == "ja"
+            and inferred["returned_language_basis"] == "catalog_default_inferred"
+            and inferred["language_fallback"] is True and header["returned_language"] == "en-US"
+            and header["returned_language_basis"] == "content_language",
+            "Language support, inference and evidence from the header were conflated.")
+    require(normalize_regions(["JP", "jp", None, "xyz", "us"]) == ["jp", "us"]
+            and validate_language_tag("zh-Hant-TW") and validate_language_tag("en-US-u-ca-gregory")
+            and not validate_language_tag("ja;Bearer private") and not validate_language_tag("en-a-aa-a-bb")
+            and default_language_for_regions(["jp"]) == "ja"
+            and default_language_for_regions(["us"], configured_language="fr-FR", link_region="jp") == "fr-FR",
+            "Locale or storefront normalization was inconsistent.")
+    require(extract_edition_markers(title="光 (with The Live Band)【リマスター】",
+                                    album="Hikari [Deluxe Edition] - EP", is_compilation=True)
+            == ["リマスター", "Deluxe Edition", "EP", "Compilation"], "Edition markers included a featuring credit.")
+    for cue in ("Remastered 2018", "2018 Remastered", "Single Version", "Deluxe Edition", "Live at Budokan",
+                "重制版", "Radio Edit", "Extended Mix"):
+        require(extract_edition_markers(title=f"光 ({cue})", album="光 - Single") == [cue, "Single"],
+                f"Missing edition {cue}")
+    for word in ("I Live Here", "Live and Let Live", "I Edit Movies", "Mix It Up", "Mix", "Edit",
+                 "Every Single Day", "feat. The Mix", "with The Live Band"):
+        require(not extract_edition_markers(title=f"{word} ({word})", album=word), "A title became an edition")
+    regional = resolve_catalog_language("JP", "JA-jp", storefronts_path=absent)
+    require(regional["catalog_language_supported"] is False and regional["returned_language"] is None
+            and resolve_catalog_language("jp", "ja-JP", response_content_language="ja")["language_fallback"] is None
+            and resolve_catalog_language("JP", "EN-us")["catalog_language_supported"] is True
+            and resolve_catalog_language("zz", "en-US", storefronts_path=absent)["returned_language"] is None,
+            "Language specificity was confused with confirmed fallback.")
+    table = root / "storefronts.json"
+    table.write_text(json.dumps({"data": [{"id": "JP", "attributes": {
+        "defaultLanguageTag": "ja-JP", "supportedLanguageTags": ["ja-JP", "en-US"]}}]}), encoding="utf-8")
+    require(storefront_languages("jp", storefronts_path=table)[0] == "ja-JP"
+            and storefront_languages("us", storefronts_path=table) == (None, ()),
+            "The fallback table overrode installed storefront data.")
+    return {"header_evidence": True, "isolated_fallback": True, "verbatim_edition": True}
+
+
+def non_cn_account_pipeline(root):
+    session = FakeSession(root, regions=["JP", "jp"])
+    session.language = None
+    session.fixture()
+    with runner(root, session, controller=FakeBackend(regions=["JP"])) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/jp/song/{SONG}")
+    track, = task["tracks"]
+    require(task["status"] == "imported" and task["account_regions"] == ["jp"]
+            and track["source"]["catalog_region"] == "jp" and track["source"]["requested_language"] == "ja"
+            and track["source"]["cross_region"] is False, "Non-CN account did not use its storefront language.")
+    return {"account_region": "jp", "requested_language": "ja"}
+
+
+def cross_region_import_with_rich_metadata(root):
+    session = FakeSession(root)
+    fixture = session.fixture()
+    metadata = {"title": "光 (Remastered 2018)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"}
+    cover = add_rich_tags(root, fixture, **metadata)
+    source = build_source_info(link_region="jp", account_regions=["cn"], availability_region="cn",
+                               requested_language="zh-Hans-CN", response_content_language="ja", returned_labels=metadata,
+                               lookup_stage="manifest", lookup_checks={"jp": 200, "cn": 200})
+    source["returned_labels"].update(artwork_url="https://cdn.invalid/private-artwork?sig=secret")
+    source["lookup_checks"]["https://cdn.invalid/private-check"] = 200
+    quality = session.qualities[SONG]
+    quality.update(metadata, album_id=ALBUM, album_artist="Album Artist", track_number=3, track_count=18,
+                   disc_number=2, release_date="2018-11-06", album_release_date="2018-11-07",
+                   edition="Remastered 2018 / EP", edition_markers=["Remastered 2018", "EP"],
+                   genre_names=["J-Pop"], composer="作曲者", record_label="Fixture Records", copyright="© Fixture",
+                   isrc="JPABC1800002", upc="0043210123456", content_rating="clean", is_single=False, is_compilation=False,
+                   is_apple_digital_master=True, audio_locale="ja-JP", has_lyrics=True, has_time_synced_lyrics=True,
+                   has_artwork=True, authorization="Bearer private-bearer", artwork={"url": "https://cdn.invalid/cover"},
+                   **source)
+    quality["selected_alac"]["media_url"] = "https://cdn.invalid/media.m3u8?sig=secret"
+
+    def extras(staged):
+        shutil.copy2(cover, staged.with_name(cover.name))
+        shutil.copy2(fixture.with_suffix(".lrc"), staged.with_suffix(".lrc"))
+
+    session.extras = extras
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/jp/song/{SONG}?token=private-input")
+    track, = task["tracks"]
+    index = read_json(root / "reports" / "library-index.json")[SONG]
+    quality_report = read_json(Path(track["quality_report_path"]))
+    validation_report = read_json(Path(track["validation_report_path"]))
+    persisted = load_task_record(root, task["task_id"])
+    require(task["status"] == "imported" and persisted == task and validation_report["metadata"] == metadata
+            and set(index) == {"file", "sha256", "metadata", "audio", "validated_at_utc",
+                               "codec_id", "task_id", "source", "tags", "assets", "tag_warnings"}
+            and index["metadata"] == metadata and len(validation_report["checks"]) == 14,
+            "Cross-region labels did not validate or the rich index changed its Stage 0 fields.")
+    for field in ("source", "tags", "assets", "tag_warnings"):
+        require(track[field] == validation_report[field] == index[field], f"{field} was lost at import.")
+    for field in ("album_id", "album_artist", "disc_number", "track_count", "release_date", "album_release_date",
+                  "edition", "edition_markers", "genre_names", "composer", "record_label", "copyright", "upc",
+                  "content_rating", "is_single", "is_compilation", "is_apple_digital_master", "audio_locale",
+                  "has_lyrics", "has_time_synced_lyrics", "has_artwork"):
+        require(track[field] == quality_report[field] == quality[field], f"Catalog field {field} was lost.")
+    require(track["source"]["returned_labels"] == metadata and track["source"]["availability_region"] == "cn"
+            and index["assets"]["lyrics"]["sidecars"][0]["file"] == str(Path(index["file"]).with_suffix(".lrc"))
+            and track["tag_warnings"] == ["ISRC differs (file JPABC1800001, catalog JPABC1800002)"],
+            "Incoming labels, verified availability or library asset state was lost.")
+    summary = format_task_summary(task)
+    for text in ("宇多田 ヒカル - 光", "ALAC 16-bit / 44.1 kHz (measured)", "Album 初恋 - EP",
+                 "Edition Remastered 2018 / EP", "Disc 2/2", "Track 3/9", "Release date 2018-11-06",
+                 "Cover embedded (PNG) + sidecar (PNG)", "Lyrics embedded + sidecar (LRC)", "Album artist Album Artist",
+                 "ISRC JPABC1800001", "UPC 0043210123456", "Record label Fixture Records", "Content rating clean",
+                 "Tag warnings", "Link region JP", "Account regions CN", "Catalog region JP", "Availability region CN",
+                 "zh-Hans-CN → ja", "Content-Language header", "fallback", "Catalog returned labels", index["file"]):
+        require(text in summary, f"Summary omitted {text}.")
+    require(all(report["signed_urls_saved"] is False for report in (quality_report, validation_report, persisted))
+            and not any(secret in json.dumps([quality_report, validation_report, persisted, index]) + summary
+                        for secret in ("cdn.invalid", "sig=secret", "private-input", "private-bearer")),
+            "A private field left the source lookup.")
+    return {"catalog_region": "jp", "availability_region": "cn", "checks": 14, "rich_index": True}
+
+
+def legacy_cross_region_already_in_library(root):
+    legacy_metadata = {"title": "Hikari (Remastered 2018)", "artist": "Utada", "album": "First Love - EP"}
+    path = make_audio(root, SONG, seconds=2)
+    add_rich_tags(root, path, **legacy_metadata)
+    reference = {**write_quality(root, path, SONG, STANDARD), **legacy_metadata}
+    imported = validation.validate_staged_file(path, root=root, quality_data=reference)
+    require(imported["imported"], "Failed to seed a Stage 0 entry.")
+    entry = read_json(root / "reports" / "library-index.json")[SONG]
+    require(len(entry) == 5, "The existing entry was not a Stage 0 index.")
+    before = library_snapshot(root)
+
+    session = FakeSession(root)
+    incoming = {"title": "光 (Remastered 2018)", "artist": "宇多田ヒカル", "album": "初恋"}
+    session.qualities[SONG] = {**reference, **incoming, "edition": "Remastered 2018", "track_number": 7, "disc_number": 1, **build_source_info(
+        link_region="jp", account_regions=["cn"], availability_region="cn", requested_language="zh-Hans-CN",
+        response_content_language="ja", returned_labels=incoming, lookup_stage="manifest",
+        lookup_checks={"jp": 200, "cn": 200})}
+    with (runner(root, session) as pipeline,
+          patch.object(validation, "inspect_library_artifact", wraps=validation.inspect_library_artifact) as inspect):
+        task = pipeline.submit_url(f"https://music.apple.com/jp/song/{SONG}")
+        inspect.assert_called_once_with(Path(entry["file"]), root=root)
+    track, = task["tracks"]
+    summary = format_task_summary(task)
+    require(task["status"] == "already_in_library" and not session.download_calls and library_snapshot(root) == before
+            and track["library_path"] == entry["file"] and track["metadata"] == legacy_metadata,
+            "The cross-region hit changed or redownloaded a verified legacy artifact.")
+    require(track["existing_source"] is None and track["existing_edition"] == "Remastered 2018 / EP"
+            and track["source"]["returned_labels"] == incoming and track["source"]["returned_language"] == "ja"
+            and track["tags"]["album_artist"] == "Album Artist" and track["assets"]["lyrics"]["sidecars"],
+            "Legacy inspection lost existing tags/assets or replaced incoming catalog provenance.")
+    for text in ("Utada - Hikari", "宇多田ヒカル - 光", "Remastered 2018 / EP",
+                 "Catalog region JP", "Availability region CN", "Lyrics embedded + sidecar (LRC)"):
+        require(text in summary, f"Cross-region library hit omitted {text}.")
+    existing_line, = (line for line in summary.splitlines() if "Existing library labels" in line)
+    incoming_line, = (line for line in summary.splitlines() if "Catalog returned labels" in line)
+    require("Disc 2/2" in existing_line and "Track 3/9" in existing_line and "Cover embedded" in summary
+            and "Disc 1" in incoming_line and "Track 7" in incoming_line and "3/9" not in incoming_line
+            and summary.count(incoming["title"]) == 1, "The catalog and library releases were mixed.")
+    index_path = root / "reports" / "library-index.json"
+    library_index.save_index(index_path, {SONG: {**entry, "tags": track["tags"], "assets": track["assets"],
+                                                   "source": {"catalog_region": "cn"}}})
+    Path(entry["file"]).with_suffix(".lrc").unlink()
+    before = library_snapshot(root)
+    with runner(root, session) as pipeline:
+        current = pipeline.submit_url(f"https://music.apple.com/jp/song/{SONG}")
+    require("Existing library catalog region CN" in format_task_summary(current)
+            and not current["tracks"][0]["assets"]["lyrics"]["sidecars"] and library_snapshot(root) == before,
+            "An enriched hit showed stale sidecars or rewrote the index.")
+    return {"legacy_index_unchanged": True, "independent_catalog_labels": True}
+
+
+def cross_region_failure_keeps_catalog_preview(root):
+    session = FakeSession(root)
+    preview = {"title": "US Title [Deluxe]", "artist": "Catalog Artist", "album": "US Album", "edition": "Deluxe",
+               "artwork_url": "https://cdn.invalid/private-artwork"}
+    with runner(root, session) as pipeline:
+        for status, error_type, reason, expected in (
+                (404, TrackNotFoundError, "unavailable_in_account_region", "not_found"),
+                (503, validation.QualityReferenceError, "missing_quality_reference", "retryable"),
+                (429, validation.QualityReferenceError, "quality_lookup_failed", "retryable")):
+            checks = {"us": 200, "cn": status}
+            source = build_source_info(link_region="us", account_regions=["cn"], requested_language="zh-Hans-CN",
+                                       response_content_language="en-US", returned_labels=preview,
+                                       lookup_stage="account_catalog", lookup_checks=checks)
+            session.qualities[SONG] = error_type("Bearer private-failure", reason=reason, lookup_details={
+                "lookup_stage": "account_catalog", "checked_regions": checks, "source": source,
+                "catalog_preview": {**preview, **source}})
+            task = pipeline.submit_url(f"https://music.apple.com/us/song/{SONG}")
+            track, = task["tracks"]
+            summary = format_task_summary(task)
+            require(track["status"] == expected
+                    and track["reason"] == (reason if status == 404 else "quality_lookup_failed")
+                    and track["lookup_stage"] == "account_catalog" and track["lookup_checks"] == checks
+                    and track["catalog_preview"]["edition"] == "Deluxe" and track["title"] == preview["title"]
+                    and track["source"] == source and "Catalog returned labels" in summary
+                    and f"CN {status}" in summary and "Lookup stage account_catalog" in summary
+                    and ("Retry this task" in summary) == (status != 404)
+                    and not any(secret in summary + json.dumps(task) for secret in ("cdn.invalid", "private-failure")),
+                    "Failed lookup lost its stage, catalog preview, retryability or privacy.")
+    require(not session.download_calls, "Unverified availability reached the downloader.")
+    return {"404": "not_found", "503": "retryable", "429": "retryable", "catalog_preview_preserved": True}
+
+
 def quality_lookup_failure_retains_and_retries(root):
     session = FakeSession(root)
     session.fixture()
@@ -245,11 +454,16 @@ def quality_lookup_failure_retains_and_retries(root):
                 and track["retained_in_staging"] and sha256(path) == original
                 and failed["task_id"] in failed["retry_hint"] and "signature=secret" not in json.dumps(failed),
                 "The transient lookup lost the staged file, retry command or privacy.")
+        session.qualities[SONG] = {**reference, "title": "Changed catalog label"}
+        changed = pipeline.retry_task(first["task_id"])["tracks"][0]
+        require(changed["status"] == "retryable" and changed["download_reference"]["title"] == reference["title"]
+                and sha256(path) == original and not (root / "quarantine").exists(),
+                "A changed reference was used to quarantine a previously staged file.")
         session.qualities[SONG] = reference
         recovered = pipeline.retry_task(first["task_id"])
-    require(recovered["status"] == "imported" and recovered["attempt_count"] == 3
+    require(recovered["status"] == "imported" and recovered["attempt_count"] == 4
             and session.download_calls == [SONG] and not path.exists(), "Retry downloaded an already-staged file.")
-    return {"attempts": 3, "downloads": 1, "imported_after_retry": True}
+    return {"attempts": 4, "downloads": 1, "imported_after_retry": True}
 
 
 def missing_tool_retains_and_retries(root):
@@ -289,6 +503,7 @@ def corrupt_and_aac_files_quarantined(root):
         path = Path(track["staged_path"])
         report = read_json(Path(track["validation_report_path"]))
         require(track["status"] == "quarantined" and not path.exists() and path.with_name("cover.jpg").is_file()
+                and not (track.get("assets") or {}).get("cover", {}).get("sidecars")
                 and sha256(Path(track["quarantine_path"])) == before[track["song_id"]], "A defective file was not safely isolated.")
         if track["song_id"] == aac:
             require(report["checks"]["codec_is_alac"] is False and len(report["checks"]) == 14,
@@ -372,6 +587,13 @@ def sidecar_failure_reports_location_and_retries(root):
             and error["source"] == str(source.with_suffix(".lrc")) and error["target"] == str(destination.with_suffix(".lrc"))
             and destination.with_suffix(".ttml").is_file() and source.with_name("cover.png").is_file()
             and error["target"] in format_task_summary(task), "Sidecar failure hid audio or lost a shared cover.")
+    index_path = root / "reports" / "library-index.json"
+    indexed = read_json(index_path)[SONG]
+    pending = library_index.find_pending_index(root, staged_path=source)
+    require(indexed == pending["prior_index_entry"] == track["prior_index_entry"]
+            and indexed["assets"] == track["assets"]
+            and [asset["format"] for asset in indexed["assets"]["lyrics"]["sidecars"]] == ["ttml"],
+            "The sidecar checkpoint did not record the exact index entry and available assets.")
     source.with_suffix(".lrc").unlink()
     opened = []
     with runner(root, folder_opener=lambda paths, **kwargs: opened.extend(paths)) as pipeline:
@@ -385,7 +607,98 @@ def sidecar_failure_reports_location_and_retries(root):
     require(restored["status"] == "imported" and not restored["tracks"][0]["sidecar_errors"]
             and not source.with_suffix(".lrc").exists() and destination.with_suffix(".lrc").is_file()
             and not library_index.load_pending_index(root), "Retry did not move the remaining lyrics.")
+    refreshed = read_json(index_path)[SONG]
+    require(refreshed["assets"] == restored["tracks"][0]["assets"]
+            and [asset["format"] for asset in refreshed["assets"]["lyrics"]["sidecars"]] == ["lrc", "ttml"],
+            "Sidecar recovery did not refresh the index with library assets.")
     return {"reported_library_path": True, "reported_sidecar_paths": True, "lyrics_recovered": True}
+
+
+def sidecar_refresh_and_legacy_recovery(root):
+    session = FakeSession(root)
+    session.fixture()
+    session.extras = lambda path: path.with_suffix(".lrc").write_text("Lyrics", encoding="utf-8")
+    session.qualities[SONG]["has_lyrics"] = True
+    move = validation._move_no_replace
+
+    def locked(source, target):
+        if source.suffix == ".lrc":
+            raise PermissionError("Locked")
+        move(source, target)
+
+    with runner(root, session) as pipeline, patch.object(validation, "_move_no_replace", side_effect=locked):
+        task = pipeline.submit_url(url())
+    pending = library_index.find_pending_index(root, song_id=SONG)
+    index_path = root / "reports" / "library-index.json"
+    before = read_json(index_path)[SONG]
+    staged = Path(pending["staged_path"]).with_suffix(".lrc")
+    destination = Path(pending["destination"]).with_suffix(".lrc")
+    library_index.save_index(index_path, {SONG: {**before, "validated_at_utc": "newer"}})
+    conflict = validation.recover_pending_import(pending, root=root)
+    require(conflict["reason"] == "index_conflict" and staged.is_file() and not destination.exists(),
+            "Stale replay moved a sidecar before checking the index.")
+    library_index.save_index(index_path, {SONG: before})
+    with runner(root, index_writer=fail_index) as pipeline:
+        failed, = pipeline.retry_task(task["task_id"])["tracks"]
+    retry = library_index.find_pending_index(root, song_id=SONG)
+    require(failed["stage"] == "index_pending" and failed["indexed"] and failed["reason"] == "index_refresh_failed"
+            and before == retry["prior_index_entry"] == read_json(index_path)[SONG]
+            and retry["tag_warnings"] == [] and retry["assets"]["lyrics"]["sidecars"]
+            and destination.is_file() and not staged.exists(), "An asset refresh failure lost its committed baseline.")
+    with runner(root) as pipeline:
+        restored = pipeline.retry_task(task["task_id"])
+    entry = read_json(index_path)[SONG]
+    require(restored["status"] == "imported" and not entry["tag_warnings"] and entry["assets"] == retry["assets"]
+            and not library_index.load_pending_index(root), "A failed asset update could not be retried.")
+    legacy = {key: value for key, value in retry.items() if key not in
+              ("tags", "assets", "tag_expectations", "tag_warnings", "prior_index_entry", "index_written")}
+    library_index.save_index(index_path, {SONG: {k: v for k, v in entry.items() if k not in ("tags", "assets", "tag_warnings")}})
+    upgraded = validation.recover_pending_import(legacy, root=root)
+    require(upgraded["imported"] and upgraded["tags"] == entry["tags"] and upgraded["assets"] == entry["assets"]
+            and validation.recover_pending_import(legacy, root=root, index_writer=fail_index)["imported"],
+            "An old journal could not upgrade its own exact entry idempotently.")
+    return {"refresh_retry": True, "legacy_replay": True, "stale_sidecars_untouched": True}
+
+
+def interrupted_sidecar_index_acknowledgement(root):
+    session = FakeSession(root)
+    session.fixture()
+    session.qualities[SONG]["has_lyrics"] = True
+    session.extras = lambda path: path.with_suffix(".lrc").write_text("Synthetic lyrics", encoding="utf-8")
+    move = validation._move_no_replace
+    checkpoint = library_index.record_pending_index
+
+    def fail_lyrics(source, destination):
+        if source.suffix == ".lrc":
+            raise PermissionError("Synthetic lyrics transfer failure")
+        return move(source, destination)
+
+    def interrupt_acknowledgement(root, entry):
+        if entry["index_written"]:
+            raise KeyboardInterrupt
+        checkpoint(root, entry)
+
+    with (runner(root, session) as pipeline, patch.object(validation, "_move_no_replace", side_effect=fail_lyrics),
+          patch.object(library_index, "record_pending_index", side_effect=interrupt_acknowledgement)):
+        try:
+            pipeline.submit_url(url())
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("The test did not interrupt the index acknowledgement.")
+    pending = library_index.find_pending_index(root, song_id=SONG)
+    index_path = root / "reports" / "library-index.json"
+    before = read_json(index_path)[SONG]
+    require(pending["prior_index_entry"] is None and pending["index_written"] is False and not before["assets"]["lyrics"]["sidecars"]
+            and before["tag_warnings"] == ["Lyrics missing (catalog lists lyrics)"],
+            "The interrupted checkpoint did not leave a prepared entry with missing library lyrics.")
+    with runner(root) as pipeline:
+        recovered = pipeline.retry_task(pending["task_id"])
+    entry = read_json(index_path)[SONG]
+    require(recovered["status"] == "imported" and not library_index.load_pending_index(root)
+            and entry["assets"]["lyrics"]["sidecars"] and entry["tag_warnings"] == recovered["tracks"][0]["tag_warnings"] == [],
+            "Offline recovery did not recognize the exact index write or re-audit restored lyrics.")
+    return {"interrupted_index_acknowledgement": True, "warnings_refreshed": True}
 
 
 def album_mixed_outcomes_and_selective_retry(root):
@@ -404,7 +717,8 @@ def album_mixed_outcomes_and_selective_retry(root):
     with runner(root, session) as pipeline:
         task = pipeline.submit_url(f"https://music.apple.com/cn/album/{ALBUM}")
         statuses = [track["status"] for track in task["tracks"]]
-        require(task["status"] == "partial" and statuses == ["imported", "retryable", "no_alac", "skipped"],
+        require(task["status"] == "partial" and "Completed 1/3 audio tracks" in format_task_summary(task)
+                and statuses == ["imported", "retryable", "no_alac", "skipped"],
                 "The album did not preserve track order and distinct outcomes.")
         session.qualities[retry_id] = reference
         retried = pipeline.retry_task(task["task_id"])
@@ -582,29 +896,34 @@ def upstream_catalog_errors_are_classified(root):
 
     session = UpstreamSession.__new__(UpstreamSession)
     session.api = Catalog()
+    session.wrapper = None  # These responses should all fail before the manifest lookup.
     session.manifests = {}
     session._run = lambda coro, timeout: asyncio.run(coro)
 
-    def expect(error_type, storefront, regions):
+    def expect(error_type, storefront, regions, reason, stage, checks):
         try:
             session.inspect_track_quality(SONG, storefront, "zh-Hans-CN", regions)
-        except error_type:
+        except error_type as error:
+            require(error.reason == reason and error.lookup_details["lookup_stage"] == stage
+                    and error.lookup_details["checked_regions"] == checks, "The lookup details lost the failed region.")
             return
         raise AssertionError(f"Expected {error_type.__name__}")
 
     session.api.reply = 404
-    expect(TrackNotFoundError, "cn", ["cn"])
+    expect(TrackNotFoundError, "cn", ["cn"], "not_found_in_link_catalog", "link_catalog", {"cn": 404})
     for code in (429, 503):
         session.api.reply = code
-        expect(validation.QualityReferenceError, "cn", ["cn"])
+        expect(validation.QualityReferenceError, "cn", ["cn"], "quality_lookup_failed", "link_catalog", {"cn": code})
     session.api.reply = 200
     session.api.empty = True
-    expect(TrackNotFoundError, "cn", ["cn"])
+    expect(TrackNotFoundError, "cn", ["cn"], "not_found_in_link_catalog", "link_catalog", {"cn": "empty"})
     session.api.empty = False
     session.api.unavailable = {"cn": 404, "jp": 503}
-    expect(validation.QualityReferenceError, "us", ["cn", "jp"])
+    expect(validation.QualityReferenceError, "us", ["cn", "jp"], "quality_lookup_failed", "account_catalog",
+           {"us": "found", "cn": 404, "jp": 503})
     session.api.unavailable["jp"] = 404
-    expect(TrackNotFoundError, "us", ["cn", "jp"])
+    expect(TrackNotFoundError, "us", ["cn", "jp"], "unavailable_in_account_region", "account_catalog",
+           {"us": "found", "cn": 404, "jp": 404})
 
     attributes = SimpleNamespace(name="Playlist", curatorName="Curator")
     values = [SimpleNamespace(id=identifier, type=kind, attributes=SimpleNamespace(name=identifier))
@@ -707,6 +1026,23 @@ def standalone_task_ownership(root):
     require(result["recovered_index"] and restored["status"] == "imported" and restored["attempt_count"] == 2
             and not library_index.load_pending_index(root), "The no-argument importer ignored a task journal")
     return {"task_qa_used": True, "unrelated_track_unchanged": True, "journal_recovered": True}
+
+
+def standalone_quality_storefront_and_language(root):
+    path = make_audio(root, SONG)
+    cached = write_quality(root, path, SONG, STANDARD)
+    session = FakeSession(root, regions=["jp"])
+    session.language = None
+    session.qualities[SONG] = cached
+    args = argparse.Namespace(import_files=False, fetch_quality=True, storefront="gb", language="en-GB")
+    with runner(root, session, controller=FakeBackend(regions=["jp"])) as pipeline:
+        record = validation._standalone_record(path, args, pipeline)
+    report = read_json(root / "reports" / "quality" / f"{SONG}.json")
+    require(record["status"] == "validated" and session.quality_calls == [SONG]
+            and report["catalog_region"] == "gb" and report["requested_language"] == "en-GB"
+            and record["source"]["account_regions"] == ["jp"] and record["source"]["catalog_region"] == "gb",
+            "The standalone flags did not replace a reference from another storefront.")
+    return {"standalone_storefront": "gb", "requested_language": "en-GB"}
 
 
 def abnormal_media_exits(root):
@@ -858,8 +1194,8 @@ def supervisor_identity_guard(root):
         pipeline.online_session()
         controller.owner = replacement
     require(controller.running and "stop" not in controller.calls, "Runner stopped a restarted backend")
-    for mode in ("tui", "login"):
-        controller = FakeBackend(running=False, regions=["cn"] if mode == "tui" else ["jp"])
+    for mode, regions, expected in (("tui", ["cn"], 0), ("login", ["jp"], 0), ("login", [], 1)):
+        controller = FakeBackend(running=False, regions=regions)
         controller.login = lambda: 0
         acquire = controller.acquire_backend
 
@@ -870,9 +1206,12 @@ def supervisor_identity_guard(root):
 
         with (patch.object(launch, "ROOT", root), patch.object(launch, "backend", controller),
               patch.object(controller, "acquire_backend", restart), patch.object(launch.subprocess, "call", return_value=0),
-              redirect_stdout(io.StringIO())):
-            require(launch.main([mode]) == int(mode == "login") and controller.running and "stop" not in controller.calls,
+              redirect_stdout(io.StringIO()) as output):
+            require(launch.main([mode]) == expected and controller.running and "stop" not in controller.calls,
                     f"{mode} stopped the wrong supervisor")
+            if mode == "login":
+                expected_message = "ready for jp" if regions else "No signed-in Apple Music regions"
+                require(expected_message in output.getvalue(), "Login did not report the actual session regions.")
     return {"serialized": True, "replacement_preserved": True}
 
 
@@ -894,6 +1233,71 @@ def redirected_unicode_cli(root):
         require(title in summary and "Other tasks have 1 staged audio" in summary,
                 "Redirected summary lost Unicode or included the current task's file")
     return {"utf8_json": True, "utf8_summary": True, "other_staged_count": 1}
+
+
+def privacy_retry_and_cli(root):
+    from pipeline_source import reference_url, submission_reference
+    from music_qa import report_fields
+
+    controller = FakeBackend(running=True, regions=[])
+    session = FakeSession(root)
+    session.fixture()
+    quality = session.qualities[SONG]
+    quality.update(composer="Bearer private", copyright="account_id=private", record_label="//cdn.invalid/private",
+                   genre_names=["eyJfixture.test.private", "user@example.invalid"], audio_locale="https://api.invalid/private")
+    require("private" not in json.dumps(report_fields(quality)), "A catalog field leaked private data.")
+    for link in ("https://apple.co/fixture", "https://itunes.apple.com/jp/album/123?i=456"):
+        require(reference_url(submission_reference(link)) == link, "A short-link retry lost its routing information.")
+    with runner(root, session, controller=controller) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/jp/album/{ALBUM}?i={SONG}&token=private", language="ja-JP")
+        require(task["stage"] == "resolve_pending" and task["requested_language"] == "ja-JP", "Lost initial language.")
+        controller.regions = ["cn"]
+        session.qualities[SONG] = validation.QualityReferenceError("Bearer private", reason="quality_lookup_failed")
+        pending = pipeline.retry_task(task["task_id"])
+        require(pending["tracks"][0]["stage"] == "download_pending", "Missing download retry checkpoint.")
+        session.qualities[SONG] = quality
+        session.download_status = "retryable"
+        staged = pipeline.retry_task(task["task_id"])
+        source = staged["tracks"][0]["source"]
+        require(staged["tracks"][0]["stage"] == "staged_pending_validation" and source["requested_language"] == "ja-JP"
+                and source["catalog_region"] == "jp" and source["account_regions"] == ["cn"], "Lost retry provenance.")
+    with runner(root) as pipeline:
+        result = pipeline.retry_task(task["task_id"])
+    require(result["status"] == "imported" and result["tracks"][0]["source"] == source, "Offline retry changed source.")
+    output = run_script(root, "launch.py", "tasks") + run_script(root, "launch.py", "tasks", "--json")
+    reports = "".join(path.read_text(encoding="utf-8") for path in (root / "reports").rglob("*.json"))
+    require(not any(token in reports + output for token in ("://", "private", "Bearer", "example.invalid", "eyJfixture")),
+            "Task, validation, index or CLI output exposed private data.")
+    for script in ("music_qa.py", "download_samples.py", "check_no_alac.py", "validate_audio.py", "pipeline.py"):
+        args = [SONG] if script in ("music_qa.py", "download_samples.py") else ["run"] if script == "pipeline.py" else []
+        for flag, value in (("--language", "ja_JP"), ("--storefront", "jpn")):
+            if script == "pipeline.py" and flag == "--storefront":
+                continue
+            run_script(root, script, *args, flag, value, expected_code=2)
+    run_script(root, "validate_audio.py", "--language", "ja", expected_code=2)
+    return {"url_free": True, "retry_stages": 3, "cli_validation": True}
+
+
+def summary_statuses(root):
+    for status in ("imported", "already_in_library", "retryable", "not_found", "no_alac", "needs_review",
+                   "quarantined", "failed"):
+        track = {"status": status, "song_id": SONG, "artist": "宇多田ヒカル", "title": "光", "album": None,
+                 "metadata": {"title": "Hikari", "artist": "Utada"}, "tag_warnings": [], "source": {
+                     "link_region": "jp", "account_regions": ["jp"], "availability_region": "jp",
+                     "returned_labels": {"title": "光", "artist": "宇多田ヒカル"}, "requested_language": "ja"}}
+        if status not in ("not_found", "no_alac"):
+            track["expected"] = {"sample_rate": 96000, "bit_depth": 24}
+        if status in ("imported", "already_in_library"):
+            track["audio"] = {"sample_rate": 44100, "bit_depth": 16, "codec": "alac"}
+        if status == "quarantined":
+            track["audio"] = {"sample_rate": 44100, "bit_depth": 0, "codec": "aac"}
+        task = {"status": status, "task_id": "test", "task_record_path": "test.json", "tracks": [track]}
+        text = format_task_summary(task)
+        require("None" not in text and text.count("宇多田ヒカル - 光") == 1 and "Availability region JP" in text
+                and ("(measured)" in text) == ("audio" in track)
+                and ("(source)" in text) == ("expected" in track and "audio" not in track)
+                and (status != "quarantined" or "AAC (measured)" in text), f"Misleading summary for {status}")
+    return {"statuses": 8}
 
 
 def redirect_and_folder_boundaries(root):
@@ -948,14 +1352,18 @@ def redirect_and_folder_boundaries(root):
 
 
 CASES = (single_track_full_flow_and_open_folder, task_b_does_not_scan_leftover_task_a,
-         repeated_submission_independent_records, quality_lookup_failure_retains_and_retries,
+         repeated_submission_independent_records, storefront_language_and_edition_rules, non_cn_account_pipeline,
+         cross_region_import_with_rich_metadata, legacy_cross_region_already_in_library,
+         cross_region_failure_keeps_catalog_preview, quality_lookup_failure_retains_and_retries,
          missing_tool_retains_and_retries, corrupt_and_aac_files_quarantined,
          half_import_index_failure_and_offline_retry, sidecar_failure_reports_location_and_retries,
+         interrupted_sidecar_index_acknowledgement, sidecar_refresh_and_legacy_recovery, privacy_retry_and_cli, summary_statuses,
          album_mixed_outcomes_and_selective_retry, backend_ownership_and_run_lock, legacy_playback_still_works,
          launch_cli_smoke, resolve_and_not_found_outcomes, pending_recovery_rejects_changed_audio,
          interrupted_rename_recovers_offline, atomic_index_write_keeps_old_bytes,
          upstream_catalog_errors_are_classified, media_timeout_retains_staged_file, redirect_and_folder_boundaries,
-         replay_requires_unchanged_index, standalone_task_ownership, abnormal_media_exits, invalid_quality_is_retryable,
+         replay_requires_unchanged_index, standalone_task_ownership, standalone_quality_storefront_and_language,
+         abnormal_media_exits, invalid_quality_is_retryable,
          unexpected_adapter_error_is_per_track, cross_process_lock_and_crash, supervisor_identity_guard,
          redirected_unicode_cli)
 

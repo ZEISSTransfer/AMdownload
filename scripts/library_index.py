@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from catalog_metadata import report_safe, source_fields
 from project_paths import scoped
 
 
@@ -42,7 +43,7 @@ def save_index(index_path: Path, index: dict[str, dict]) -> None:
 
 
 def commit_pending_entry(index_path: Path, pending: dict, entry: dict, *, writer=None) -> tuple[bool, str | None]:
-    """Compare under the caller's RunLock. Old journals can only fill an empty slot."""
+    """Compare the exact prepared/prior snapshot under the caller's RunLock."""
     index = load_index(index_path)
     song_id = pending["song_id"]
     current = index.get(song_id)
@@ -57,12 +58,18 @@ def commit_pending_entry(index_path: Path, pending: dict, entry: dict, *, writer
 
 def build_index_entry(destination: Path | str, sha256: str, metadata: dict, audio: dict,
                       validated_at_utc: str, *, codec_id: str | None = None,
-                      task_id: str | None = None, source: dict | None = None) -> dict:
-    entry = {"file": str(destination), "sha256": sha256, "metadata": metadata,
+                      task_id: str | None = None, source: dict | None = None,
+                      tags: dict | None = None, assets: dict | None = None,
+                      tag_warnings: list | None = None) -> dict:
+    entry = {"file": str(destination), "sha256": sha256,
+             "metadata": {key: metadata[key] for key in ("title", "artist", "album")},
              "audio": audio, "validated_at_utc": validated_at_utc}
-    entry.update((key, value) for key, value in (("codec_id", codec_id), ("task_id", task_id),
-                                                  ("source", source)) if value is not None)
-    return entry
+    if task_id is not None:
+        entry.update((key, value) for key, value in (("codec_id", codec_id), ("task_id", task_id),
+                                                    ("source", source_fields(source) if source else source),
+                                                    ("tags", tags), ("assets", assets),
+                                                    ("tag_warnings", tag_warnings)) if value is not None)
+    return report_safe(entry)
 
 
 def channel_count(channels: str | int) -> int:
@@ -115,7 +122,7 @@ def record_pending_index(root: Path, entry: dict) -> None:
     destination = scoped(Path(entry["destination"]), root / "library", root=root)
     scoped(Path(entry["staged_path"]), root / "staging", root=root)
     pending = load_pending_index(root)
-    pending[_path_key(destination)] = entry
+    pending[_path_key(destination)] = report_safe(entry)
     atomic_write_json(pending_index_path(root), pending)
 
 

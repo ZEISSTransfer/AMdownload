@@ -1,6 +1,5 @@
 """Fully decode staged ALAC and import only files matching source QA."""
 
-import argparse
 import hashlib
 import json
 import math
@@ -14,10 +13,13 @@ import sys
 from uuid import uuid4
 
 from mutagen import MutagenError
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4Cover
 
+from catalog_metadata import (CatalogParser, default_language_for_regions, extract_edition_markers, format_edition,
+                              normalize_region, redact_message, report_safe, safe_metadata_text, source_fields)
 import library_index
-from project_paths import FFMPEG_BIN, ROOT, configure_environment, scoped
+from music_qa import audio_fields, catalog_fields, report_fields
+from project_paths import FFMPEG_BIN, ROOT, configure_environment, scoped, scoped_files
 import task_store
 from task_store import ActiveInstanceError, generate_task_id, utc_now
 
@@ -32,8 +34,10 @@ class ValidationErrorBase(RuntimeError):
     reason = "validation_unavailable"
     retry_hint = "Check access to the file and retry."
 
-    def __init__(self, message: str, *, reason: str | None = None, retry_hint: str | None = None):
+    def __init__(self, message: str, *, reason: str | None = None, retry_hint: str | None = None,
+                 lookup_details: dict | None = None):
         super().__init__(message)
+        self.lookup_details = lookup_details
         if reason is not None:
             self.reason = reason
         if retry_hint is not None:
@@ -134,15 +138,132 @@ def _mp4_tags(path: Path) -> dict:
             raise FileDefectError("Invalid MP4 container", reason="invalid_container") from None
 
 
+def _atoms(tags, key):
+    values = tags.get(key) if tags is not None else None
+    return values if isinstance(values, (list, tuple)) else ()
+
+
 def _song_id(tags: dict) -> str:
-    values = tags.get("cnID", [])
-    if not values or not re.fullmatch(r"[0-9]+", str(values[0])):
+    values = _atoms(tags, "cnID")
+    if not values or not re.fullmatch(r"[1-9][0-9]*", str(values[0])):
         raise FileDefectError("An embedded Apple song ID is required", reason="missing_song_id")
     return str(values[0])
 
 
 def catalog_id(path: Path) -> str:
     return _song_id(_mp4_tags(path))
+
+
+def extract_file_tags(tags):
+    """Read known MP4 atoms without including image bytes or lyrics text."""
+    text_atoms = {"title": "©nam", "artist": "©ART", "album": "©alb", "album_artist": "aART",
+                  "album_release_date": "©day", "purchase_date": "purd", "composer": "©wrt",
+                  "record_label": "©pub", "copyright": "cprt", "isrc": "----:com.apple.iTunes:ISRC",
+                  "upc": "----:com.apple.iTunes:BARCODE"}
+    result = {}
+    for key, atom in text_atoms.items():
+        values = _atoms(tags, atom)
+        if values:
+            value = values[0]
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="replace")
+            if value := safe_metadata_text(value):
+                result[key] = value
+    if genres := _atoms(tags, "©gen"):
+        result["genre_names"] = [value for item in genres if (value := safe_metadata_text(item))]
+    for atom, number, count in (("trkn", "track_number", "track_count"), ("disk", "disc_number", "disc_count")):
+        if (values := _atoms(tags, atom)) and isinstance(values[0], (list, tuple)):
+            result.update((key, value) for key, value in zip((number, count), values[0])
+                          if type(value) is int and value > 0)
+    for atom, key in (("cnID", "song_id"), ("plID", "album_id"), ("atID", "artist_id")):
+        if (values := _atoms(tags, atom)) and type(values[0]) is int and values[0] > 0:
+            result[key] = str(values[0])
+    if (ratings := _atoms(tags, "rtng")) and type(ratings[0]) is int:
+        result.update(rating=ratings[0], content_rating={0: "unrated", 1: "explicit", 2: "clean"}.get(ratings[0]))
+    formats = {MP4Cover.FORMAT_JPEG: "jpeg", MP4Cover.FORMAT_PNG: "png"}
+    result["embedded_cover"] = [{"format": formats.get(item.imageformat, "unknown"), "bytes": len(item)}
+                                for item in _atoms(tags, "covr") if isinstance(item, MP4Cover) and item]
+    characters = sum(len(item) for item in _atoms(tags, "©lyr") if isinstance(item, str) and item.strip())
+    result["embedded_lyrics"] = {"present": bool(characters), "characters": characters}
+    markers = extract_edition_markers(title=result.get("title"), album=result.get("album"),
+                                      is_compilation=(tags or {}).get("cpil"))
+    result.update(edition_markers=markers, edition=format_edition(markers))
+    return result
+
+
+def _covers(directory, root):
+    directory = scoped(directory, directory, root=root)
+    for path in sorted(directory.glob("cover.*")):
+        if path.stem.lower() == "cover" and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif"}:
+            yield path
+
+
+def inspect_sidecar_assets(audio_path, base, *, root=ROOT):
+    audio_path = scoped(audio_path, base, root=root)
+    results = {}
+    for key, candidates in (("cover", _covers(audio_path.parent, root)),
+                            ("lyrics", [audio_path.with_suffix(ext) for ext in (".lrc", ".ttml")])):
+        files = []
+        for candidate in candidates:
+            try:
+                path = scoped(candidate, audio_path.parent, root=root)
+                if path == candidate and path.is_file():
+                    files.append({"file": str(path), "format": candidate.suffix.lstrip(".").lower(),
+                                  "bytes": path.stat().st_size})
+            except (OSError, ValueError, RuntimeError):
+                continue
+        results[key] = {"sidecars": files}
+    return results
+
+
+def _artifact_assets(path, base, tags, root):
+    assets = inspect_sidecar_assets(path, base, root=root)
+    assets["cover"]["embedded"] = tags["embedded_cover"]
+    assets["lyrics"]["embedded"] = tags["embedded_lyrics"]
+    return assets
+
+
+def inspect_library_artifact(path, *, root=ROOT):
+    path = scoped(path, root / "library", root=root)
+    tags = extract_file_tags(_mp4_tags(path))
+    return {"tags": tags, "assets": _artifact_assets(path, root / "library", tags, root), "edition": tags["edition"]}
+
+
+_AUDIT_TAGS = {
+    "artist": ("artist", "Artist"), "album": ("album", "Album"), "album_artist": ("album_artist", "Album artist"),
+    "album_id": ("album_id", "Album ID"), "track_number": ("track_number", "Track number"),
+    "disc_number": ("disc_number", "Disc number"), "album_release_date": ("album_release_date", "Album date"),
+    "release_date": ("purchase_date", "Track date"), "genre_names": ("genre_names", "Genres"),
+    "composer": ("composer", "Composer"), "record_label": ("record_label", "Record label"),
+    "copyright": ("copyright", "Copyright"), "isrc": ("isrc", "ISRC"), "upc": ("upc", "UPC"),
+    "content_rating": ("content_rating", "Content rating"),
+}
+_AUDIT_FIELDS = {*_AUDIT_TAGS, "track_count", "has_artwork", "has_lyrics", "has_time_synced_lyrics"}
+
+
+def audit_tags(file_tags, assets, quality):
+    """Compare known catalog expectations without adding any validation gates."""
+    warnings = []
+    quality = catalog_fields(quality or {})
+    fields = _AUDIT_TAGS
+    # The ripper embeds the track total for each disc. The catalog gives the album total.
+    if file_tags.get("disc_count") == 1:
+        fields = {**fields, "track_count": ("track_count", "Track count")}
+    for key, (file_key, label) in fields.items():
+        if expected := quality.get(key):
+            actual = file_tags.get(file_key)
+            if actual is None or actual == []:
+                warnings.append(f"{label} missing from file tags")
+            elif actual != expected:
+                warnings.append(f"{label} differs (file {actual}, catalog {expected})")
+    cover = file_tags.get("embedded_cover") or any(item["bytes"] for item in assets.get("cover", {}).get("sidecars", []))
+    lyrics = (file_tags.get("embedded_lyrics") or {}).get("present") or any(
+        item["bytes"] for item in assets.get("lyrics", {}).get("sidecars", []))
+    if quality.get("has_artwork") is True and not cover:
+        warnings.append("Cover missing (catalog lists artwork)")
+    if (quality.get("has_lyrics") is True or quality.get("has_time_synced_lyrics") is True) and not lyrics:
+        warnings.append("Lyrics missing (catalog lists lyrics)")
+    return report_safe(warnings)
 
 
 def read_quality(path: Path, *, root: Path = ROOT) -> dict:
@@ -249,8 +370,12 @@ def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT
     progress = dict(line.split("=", 1) for line in decode.stdout.splitlines() if "=" in line)
     out_time = progress.get("out_time_us", "0")
     decoded_seconds = int(out_time) / 1_000_000 if out_time.lstrip("-").isdigit() else 0.0
-    metadata = {key: (tags.get(atom) or [""])[0] for key, atom in
+    metadata = {key: (_atoms(tags, atom) or [""])[0] for key, atom in
                 (("title", "\xa9nam"), ("artist", "\xa9ART"), ("album", "\xa9alb"))}
+    title_matches = metadata["title"] == quality["title"]
+    if "title_sha256" in quality:
+        title_matches = (safe_metadata_text(metadata["title"]) == quality["title"]
+                         and hashlib.sha256(metadata["title"].encode("utf-8")).hexdigest() == quality["title_sha256"])
     checks = {
         "codec_is_alac": actual["codec"] == "alac",
         "sample_rate_matches_source": actual["sample_rate"] == expected["sample_rate"],
@@ -263,12 +388,19 @@ def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT
         "full_decode_exit_success": decode.returncode == 0,
         "no_decoder_error_output": not decode.stderr.strip(),
         "decode_reached_end": progress.get("progress") == "end",
-        "metadata_present": all(metadata.values()),
-        "title_matches_catalog": metadata["title"] == quality["title"],
+        "metadata_present": all(isinstance(value, str) and value.strip() for value in metadata.values()),
+        "title_matches_catalog": title_matches,
         "embedded_song_id_matches_catalog": song_id == quality["song_id"],
     }
-    return {"song_id": song_id, "file": str(path), "metadata": metadata, "actual": actual,
-            "expected": expected, "source_media_duration_seconds": source_duration,
+    file_tags = extract_file_tags(tags)
+    assets = _artifact_assets(path, root / "staging", file_tags, root)
+    catalog = catalog_fields(quality)
+    tag_expectations = {key: value for key, value in catalog.items() if key in _AUDIT_FIELDS}
+    return {"song_id": song_id, "file": str(path),
+            "metadata": {key: safe_metadata_text(value) or "" for key, value in metadata.items()}, "actual": actual,
+            "catalog": catalog, "source": source_fields(quality),
+            "tags": file_tags, "assets": assets, "tag_warnings": audit_tags(file_tags, assets, tag_expectations),
+            "tag_expectations": tag_expectations, "expected": audio_fields(expected), "source_media_duration_seconds": source_duration,
             "decoded_duration_seconds": decoded_seconds, "checks": checks, "passed": all(checks.values()),
             "sha256": digest(path), "bytes": path.stat().st_size, "decoder_exit_code": decode.returncode,
             "decoder_error_output_present": bool(decode.stderr.strip()), "network_protocols_allowed": ["file", "pipe"],
@@ -305,12 +437,12 @@ def move_audio_only(path: Path, base: Path, *, root: Path = ROOT) -> Path:
     return destination
 
 
-def _sidecars(path: Path, destination: Path, *, include_cover: bool) -> list[dict]:
+def _sidecars(path: Path, destination: Path, *, include_cover: bool, root: Path) -> list[dict]:
     sidecars = [{"source": str(path.with_suffix(ext)), "target": str(destination.with_suffix(ext)),
                  "action": "move"} for ext in (".lrc", ".ttml")]
     if include_cover:
         sidecars.extend({"source": str(cover), "target": str(destination.with_name(cover.name)), "action": "copy"}
-                        for cover in sorted(path.parent.glob("cover.*")))
+                        for cover in _covers(path.parent, root))
     return sidecars
 
 
@@ -329,6 +461,8 @@ def _transfer_plan(sidecars: list[dict], base: Path, root: Path, *, required=Fal
         try:
             source = scoped(Path(sidecar["source"]), root / "staging", root=root)
             target = scoped(Path(sidecar["target"]), base, root=root)
+            if source != Path(sidecar["source"]) or target != Path(sidecar["target"]):
+                raise ValueError("Sidecar redirects are unsafe")
             if target.is_file() or (not required and not source.is_file()):
                 continue
             if not source.is_file():
@@ -355,7 +489,7 @@ def _transfer_plan(sidecars: list[dict], base: Path, root: Path, *, required=Fal
 def transfer_sidecars(staged_audio_path: Path, destination_audio_path: Path, base: Path, *, root: Path = ROOT) -> dict:
     staged = scoped(staged_audio_path, root / "staging", root=root)
     destination = scoped(destination_audio_path, base, root=root)
-    return _transfer_plan(_sidecars(staged, destination, include_cover=True), base, root)
+    return _transfer_plan(_sidecars(staged, destination, include_cover=True, root=root), base, root)
 
 
 def move_audio(path: Path, base: Path, *, root: Path = ROOT) -> Path:
@@ -380,21 +514,13 @@ def quarantine_staged_file(path: Path, *, root: Path = ROOT) -> dict:
         except FileExistsError:
             unique = relative.with_stem(f"{relative.stem}-{uuid4().hex[:8]}")
             destination = scoped(base / unique, base, root=root)
-    sidecars = _transfer_plan(_sidecars(path, destination, include_cover=False), base, root)
+    sidecars = _transfer_plan(_sidecars(path, destination, include_cover=False, root=root), base, root)
     return {"destination": str(destination), "quarantine_path": str(destination), "quarantined": True,
             "sidecars": sidecars, "sidecar_errors": sidecars["errors"]}
 
 
 def _index_path(root: Path) -> Path:
     return scoped(root / "reports" / "library-index.json", root / "reports", root=root)
-
-
-def redact_message(value) -> str:
-    message = re.sub(r"(?i)(?:https?|skd)://[^\s]+|\bbearer\s+[^\s]+|eyJ[\w=-]+\.[\w=-]+\.[\w=-]+",
-                     "[redacted]", str(value))
-    return re.sub(r"""(?i)(?:apple[ _-]?id|password|passwd|token|authorization|credentials?|username|2fa)"""
-                  r"""['"]?\s*[:=]\s*[^\r\n]+|[\w.%+-]+@[\w.-]+\.[a-z]{2,}(?::\S+)?""",
-                  "[redacted]", message)
 
 
 def _error_message(error: Exception) -> str:
@@ -409,6 +535,40 @@ def _retry_import(record: dict, stage: str, reason: str, error: Exception | None
         record.update(error_type=type(error).__name__, error_message=_error_message(error))
 
 
+def _pending_entry(pending):
+    return library_index.build_index_entry(pending["destination"], pending["sha256"], pending["metadata"],
+                                           pending["audio"], pending["validated_at_utc"],
+                                           codec_id=pending.get("codec_id"), task_id=pending.get("task_id"),
+                                           source=pending.get("source"), tags=pending.get("tags"),
+                                           assets=pending.get("assets"), tag_warnings=pending.get("tag_warnings"))
+
+
+def _refresh_artifact(pending, destination, root):
+    tags = pending.get("tags")
+    if not isinstance(tags, dict) or not {"embedded_cover", "embedded_lyrics"} <= tags.keys():
+        tags = extract_file_tags(_mp4_tags(destination))
+    assets = _artifact_assets(destination, root / "library", tags, root)
+    expectations = pending.get("tag_expectations")
+    if expectations is None:
+        expectations = pending.get("catalog_audit_context") or pending.get("catalog")
+    if expectations is None:
+        # Older journals may have warnings but no expectations to re-audit.
+        warnings = list(pending.get("tag_warnings") or [])
+        for key, label in (("cover", "Cover"), ("lyrics", "Lyrics")):
+            if any(item["bytes"] for item in assets[key]["sidecars"]):
+                warnings = [item for item in warnings if not item.startswith(f"{label} missing (catalog lists ")]
+    else:
+        warnings = audit_tags(tags, assets, expectations)
+    return {"tags": tags, "assets": assets, "tag_warnings": warnings}
+
+
+def _index_conflict(record, existing):
+    record.update(status="needs_review", stage="complete", reason="index_conflict", imported=False,
+                  indexed=False, existing_library_path=existing)
+    record.pop("retry_hint", None)
+    return record
+
+
 def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sidecar_transfer,
                    checkpoint=None, recovering=False) -> dict:
     base = root / "library"
@@ -416,7 +576,35 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
     staged = scoped(Path(pending["staged_path"]), root / "staging", root=root)
     plan = pending.get("pending_sidecars")
     try:
+        index_path = _index_path(root)
+        if recovering:
+            # Check before moving even one sidecar. A crash can land the exact
+            # prepared index write before the journal acknowledges it.
+            current = library_index.load_index(index_path).get(pending["song_id"])
+            if current == _pending_entry(pending):
+                pending["prior_index_entry"] = record["prior_index_entry"] = current
+                pending["index_written"] = record["indexed"] = True
+            elif current != pending.get("prior_index_entry"):
+                # Replaying an already upgraded legacy journal is a no-op only
+                # when *all* fields of the reconstructed entry still match.
+                refreshed = _refresh_artifact(pending, destination, root)
+                if current != _pending_entry({**pending, **refreshed}):
+                    return _index_conflict(record, current.get("file") if isinstance(current, dict) else None)
+                pending["prior_index_entry"] = record["prior_index_entry"] = current
+                pending["index_written"] = record["indexed"] = True
+    except (OSError, ValueError, RuntimeError) as error:
+        _retry_import(record, "index_pending", "index_read_failed", error)
+        return record
+    try:
         if plan is not None:
+            for item in plan:
+                source, target = Path(item["source"]), Path(item["target"])
+                if (source.parent != staged.parent or target.parent != destination.parent
+                        or not ((item["action"] == "move" and source.suffix.lower() in {".lrc", ".ttml"}
+                                 and source.stem == staged.stem and target == destination.with_suffix(source.suffix))
+                                or (item["action"] == "copy" and source.stem.lower() == "cover"
+                                    and target.name == source.name))):
+                    raise ValueError("Invalid journaled sidecar")
             sidecars = _transfer_plan(plan, base, root, required=True)
         else:
             sidecars = (sidecar_transfer or transfer_sidecars)(staged, destination, base, root=root)
@@ -428,29 +616,27 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
     record.update(sidecars=sidecars, sidecar_errors=sidecars["errors"], pending_sidecars=sidecars["pending_sidecars"])
     pending["pending_sidecars"] = sidecars["pending_sidecars"]
     try:
+        refreshed = _refresh_artifact(pending, destination, root)
+        record.update(refreshed)
+        pending.update(refreshed)
         library_index.record_pending_index(root, pending)
         if checkpoint is not None:
             checkpoint(record)
-        record["indexed"] = False
-        index_path = _index_path(root)
-        entry = library_index.build_index_entry(destination, pending["sha256"], pending["metadata"],
-                                               pending["audio"], pending["validated_at_utc"],
-                                               codec_id=pending.get("codec_id"), task_id=pending.get("task_id"),
-                                               source=pending.get("source"))
+        entry = _pending_entry(pending)
         committed, existing = library_index.commit_pending_entry(index_path, pending, entry, writer=index_writer)
         if not committed:
-            record.update(status="needs_review", stage="complete", reason="index_conflict", imported=False,
-                          existing_library_path=existing)
-            record.pop("retry_hint", None)
-            return record
+            return _index_conflict(record, existing)
     except Exception as error:
-        _retry_import(record, "index_pending", "index_write_failed", error)
+        _retry_import(record, "index_pending", "index_refresh_failed" if record["indexed"] else "index_write_failed", error)
         return record
 
     record["indexed"] = True
+    if "index_written" in record:
+        record["index_written"] = True
     try:
         if sidecars["errors"]:
             pending["index_written"] = True
+            pending["prior_index_entry"] = record["prior_index_entry"] = entry
             library_index.record_pending_index(root, pending)
             missing = any(item["error_type"] == "FileNotFoundError" for item in sidecars["errors"])
             _retry_import(record, "sidecar_pending", "sidecar_missing" if missing else "sidecar_transfer_failed")
@@ -473,14 +659,19 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, task
     path = scoped(path, root / "staging", root=root)
     base = root / "library"
     destination = scoped(base / _staged_relative(path, root), base, root=root)
+    if any(redact_message(value) != str(value) for value in (path, destination)):
+        raise ValidationErrorBase("Rename the sensitive file path before import", reason="private_file_path")
     if destination.exists():
         raise DestinationConflictError(destination)
     codec_id = record["expected"].get("codec_id") if task_id else None
     prior = library_index.load_index(_index_path(root)).get(record["song_id"])
+    source_info = source_fields(source_info or record.get("source") or {}) or None
     pending = {"song_id": record["song_id"], "staged_path": str(path), "destination": str(destination),
+               "signed_urls_saved": False,
                "prior_index_entry": prior,
                "library_path": str(destination), "sha256": record["sha256"], "metadata": record["metadata"],
                "audio": record["actual"], "validated_at_utc": record["checked_at_utc"], "codec_id": codec_id,
+               "tags": record.get("tags"), "tag_expectations": record.get("tag_expectations"),
                "task_id": task_id, "source": source_info, "pending_sidecars": None, "index_written": False}
     # The recovery information survives termination immediately after the rename.
     library_index.record_pending_index(root, pending)
@@ -540,7 +731,21 @@ def failure_record(path: Path, error: ValidationErrorBase) -> dict:
         record["retry_hint"] = error.retry_hint
     if isinstance(error, DestinationConflictError):
         record["existing_library_path"] = str(error.existing_path)
+    record.update(lookup_failure_fields(error))
     return record
+
+
+def lookup_failure_fields(error):
+    details = error.lookup_details or {}
+    result = source_fields(details)
+    if isinstance(source := details.get("source"), dict):
+        result["source"] = source_fields(source)
+    if isinstance(preview := details.get("catalog_preview"), dict):
+        result["catalog_preview"] = {**catalog_fields(preview), **source_fields(preview)}
+    if "checked_regions" in details:
+        checks = source_fields({"lookup_checks": details["checked_regions"]})["lookup_checks"]
+        result.update(checked_regions=checks, lookup_checks=checks)
+    return result
 
 
 def validate_staged_file(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN,
@@ -575,6 +780,11 @@ def validate_staged_file(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FF
                     record.update(status="retryable", reason="quarantine_move_failed",
                                   isolation_error_type=type(isolation_error).__name__,
                                   retry_hint="Restore access to staging and quarantine, then retry.")
+                else:
+                    if tags := record.get("tags"):
+                        isolated = Path(record["quarantine_path"])
+                        record["assets"] = _artifact_assets(isolated, root / "quarantine", tags, root)
+                        record["tag_warnings"] = audit_tags(tags, record["assets"], record.get("tag_expectations"))
         elif "song_id" not in record:
             try:
                 record["song_id"] = catalog_id(path)
@@ -613,7 +823,6 @@ def _task_record(path, task_id, args, runner):
 
 
 def _standalone_record(path: Path, args, runner) -> dict:
-    from music_qa import report_fields
     from pipeline_source import SessionUnavailableError
 
     root, ffmpeg_bin = runner.root, runner.ffmpeg_bin
@@ -630,6 +839,7 @@ def _standalone_record(path: Path, args, runner) -> dict:
         return recover_pending_import(pending, root=root)
     quality_path = None
     if args.fetch_quality:
+        storefront, language = getattr(args, "storefront", None), getattr(args, "language", None)
         try:
             song_id = catalog_id(path)
         except (FileDefectError, OSError):
@@ -637,18 +847,32 @@ def _standalone_record(path: Path, args, runner) -> dict:
         else:
             quality_path = scoped(root / "reports" / "quality" / f"{song_id}.json", root / "reports", root=root)
             try:
-                quality_spec(read_quality(quality_path, root=root))
+                quality = read_quality(quality_path, root=root)
+                quality_spec(quality)
+                catalog_region = normalize_region(quality.get("catalog_region") or quality.get("storefront"))
+                if (quality["song_id"] != song_id or storefront and storefront != catalog_region
+                        or language and language.lower() != str(quality.get("requested_language")).lower()):
+                    raise QualityReferenceError("The cached reference used a different storefront or language")
             except QualityReferenceError:
                 try:
                     require_validation_tools(ffmpeg_bin)
                     session, regions = runner.online_session()
-                    quality = session.inspect_track_quality(song_id, regions[0], session.language, regions)
+                    storefront = storefront or regions[0]
+                    language = language or default_language_for_regions(
+                        regions, configured_language=getattr(session, "language", None), link_region=storefront)
+                    quality = session.inspect_track_quality(song_id, storefront, language, regions)
+                    quality_spec(quality)
+                    if quality["song_id"] != song_id:
+                        raise QualityReferenceError("The reference gives a different song ID")
                     library_index.atomic_write_json(quality_path, report_fields(quality))
                 except SessionUnavailableError as error:
                     failure = QualityReferenceError("The Apple Music session is unavailable for source verification",
                                                     reason="quality_lookup_failed", retry_hint=error.retry_hint)
                     return {**failure_record(path, failure), "song_id": song_id}
                 except ValidationErrorBase as error:
+                    return {**failure_record(path, error), "song_id": song_id}
+                except Exception:
+                    error = QualityReferenceError("Catalog lookup failed", reason="quality_lookup_failed")
                     return {**failure_record(path, error), "song_id": song_id}
     return validate_staged_file(path, root=root, quality_path=quality_path, ffmpeg_bin=ffmpeg_bin,
                                 import_files=args.import_files)
@@ -660,7 +884,8 @@ def main(args, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN) -> bool:
     with PipelineRunner(root=root, ffmpeg_bin=ffmpeg_bin) as runner:
         root = runner.root
         staging = scoped(root / "staging", root / "staging", root=root)
-        paths = [Path(value) for value in args.files] if args.files else sorted(staging.rglob("*.m4a"))
+        paths = ([Path(value) for value in args.files] if args.files
+                 else sorted(scoped_files(staging, "*.m4a", root=root)))
         paths = [scoped(path, staging, root=root) for path in paths]
         if args.import_files and not args.files:
             for pending in library_index.load_pending_index(root).values():
@@ -674,12 +899,16 @@ def main(args, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN) -> bool:
         directory = scoped(root / "reports" / "validation", root / "reports", root=root)
         results = []
         for path in dict.fromkeys(paths):
-            record = _standalone_record(path, args, runner)
+            record = report_safe(_standalone_record(path, args, runner))
             if record["status"] == "retryable" and args.import_files and record.get("task_id"):
                 record["retry_command"] = task_store.retry_command(root, record["task_id"])
             elif record["status"] == "retryable":
                 fetch_quality = args.fetch_quality or record["reason"] in {"missing_quality_reference", "quality_lookup_failed"}
                 fetch = " --fetch-quality" if fetch_quality else ""
+                if fetch_quality and getattr(args, "storefront", None):
+                    fetch += f" --storefront {args.storefront}"
+                if fetch_quality and getattr(args, "language", None):
+                    fetch += f" --language {args.language}"
                 action = " --import" if args.import_files else ""
                 record["retry_command"] = f'"{sys.executable}" -B "{root / "scripts" / "validate_audio.py"}"{action}{fetch} "{path}"'
             if song_id := record.get("song_id"):
@@ -701,12 +930,16 @@ if __name__ == "__main__":
     configure_environment()
     # Share the exception classes with the runner when this file is used as the entry point.
     sys.modules["validate_audio"] = sys.modules[__name__]
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CatalogParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     parser.add_argument("--import", dest="import_files", action="store_true")
     parser.add_argument("--fetch-quality", action="store_true")
+    parser.add_catalog_options()
+    args = parser.parse_args()
+    if (args.storefront or args.language) and not args.fetch_quality:
+        parser.error("--storefront and --language require --fetch-quality")
     try:
-        raise SystemExit(0 if main(parser.parse_args()) else 1)
+        raise SystemExit(0 if main(args) else 1)
     except (KeyboardInterrupt, EOFError):
         print("Validation/import cancelled.")
         raise SystemExit(130)

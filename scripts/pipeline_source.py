@@ -1,18 +1,23 @@
 """Apple Music link parsing and the pipeline's lazy adapter for the pinned downloader."""
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
+from catalog_metadata import (build_source_info, default_language_for_regions, extract_edition_markers, format_edition,
+                              normalize_region, normalize_regions, redact_message, safe_metadata_text, validate_language_tag)
 from project_paths import FFMPEG_BIN, ROOT, scoped
 from task_store import task_staging_dir
-from validate_audio import QualityReferenceError, ToolUnavailableError, ValidationErrorBase, quality_spec
+from validate_audio import QualityReferenceError, ToolUnavailableError, ValidationErrorBase
 
 MUSIC_HOSTS = {"music.apple.com", "beta.music.apple.com"}
 REDIRECT_HOSTS = MUSIC_HOSTS | {"itunes.apple.com", "apple.co"}
+CATALOG_SONG = re.compile(r"https://amp-api\.music\.apple\.com/v1/catalog/([a-z]{2})/songs/([0-9]+)")
+_song_evidence = ContextVar("song_evidence", default=None)
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,9 @@ class TrackSpec:
     track_number: int | None = None
     playlist_info: dict | None = None
     task_id: str | None = None
+    release_date: str | None = None
+    edition: str | None = None
+    album_artist: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,12 +106,12 @@ def parse_apple_music_url(raw_url: str) -> ParsedURL | None:
     if url is None or url.hostname not in MUSIC_HOSTS:
         return None
     parts = url.path.strip("/").split("/")
-    if len(parts) < 3 or not re.fullmatch(r"[A-Za-z]{2}", parts[0]):
+    if len(parts) < 3 or not (storefront := normalize_region(parts[0])):
         return None
-    storefront, url_type = parts[0].lower(), parts[1]
+    url_type = parts[1]
     target_id = parts[-1]
     if url_type == "playlist":
-        if not re.fullmatch(r"pl\.[A-Za-z0-9._-]+", target_id):
+        if not re.fullmatch(r"pl\.[A-Za-z0-9._-]+", target_id) or redact_message(target_id) != target_id:
             return None
     elif url_type not in {"song", "album", "artist", "music-video"} or not re.fullmatch(r"[0-9]+", target_id):
         return None
@@ -125,12 +133,37 @@ def submission_url(raw_url: str) -> str | None:
     url = _apple_url(raw_url)
     if url is None or url.hostname not in {"apple.co", "itunes.apple.com"}:
         return None
-    if not re.fullmatch(r"/[A-Za-z0-9._%/-]{1,1024}", url.path) or any(
-            part in {".", ".."} for part in url.path.split("/")):
+    if (not re.fullmatch(r"/[A-Za-z0-9._%/-]{1,1024}", url.path)
+            or redact_message(unquote(url.path)) != unquote(url.path)
+            or any(part in {".", "..", ""} for part in unquote(url.path).strip("/").split("/"))):
         return None
     track = parse_qs(url.query).get("i", [""])[0]
     query = f"?i={track}" if re.fullmatch(r"[0-9]+", track) else ""
     return f"https://{url.hostname}{url.path}{query}"
+
+
+def submission_reference(url):
+    """Persist just enough to reconstruct an unresolved submission offline."""
+    if not url:
+        return None
+    if parsed := parse_apple_music_url(url):
+        return {"kind": parsed.url_type, "id": parsed.target_id, "region": parsed.storefront}
+    if canonical := submission_url(url):
+        parts = urlsplit(canonical)
+        return {"kind": "short" if parts.hostname == "apple.co" else "itunes",
+                "path": parts.path, "selection": parse_qs(parts.query).get("i", [None])[0]}
+    return None
+
+
+def reference_url(reference):
+    if not reference:
+        return None
+    kind = reference["kind"]
+    if kind in ("short", "itunes"):
+        host = "apple.co" if kind == "short" else "itunes.apple.com"
+        query = f"?i={reference['selection']}" if reference.get("selection") else ""
+        return submission_url(f"https://{host}{reference['path']}{query}")
+    return submission_url(f"https://music.apple.com/{reference['region']}/{kind}/{reference['id']}")
 
 
 async def _redirect_response(client, url):
@@ -149,7 +182,10 @@ async def _redirect_response(client, url):
 def guard_web_requests(api, *, check_status=True):
     import httpx
 
-    request = api._request
+    request = getattr(api, "_unguarded_request", api._request)
+    api._unguarded_request = request
+    api._catalog_content_languages = {}
+    api._catalog_song_statuses = {}
 
     async def checked(method, url, **kwargs):
         if kwargs.get("follow_redirects"):
@@ -157,7 +193,42 @@ def guard_web_requests(api, *, check_status=True):
             # client without the catalog Authorization header for public share links.
             async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
                 return await _redirect_response(client, url)
-        response = await request(method, url, **kwargs)
+        song = CATALOG_SONG.fullmatch(url) if method == "GET" else None
+        if song:
+            key = song.groups()
+            api._catalog_content_languages.pop(key, None)
+            api._catalog_song_statuses.pop(key, None)
+        try:
+            response = await request(method, url, **kwargs)
+        finally:
+            if song:
+                # Another request for this song may have completed during the await.
+                api._catalog_content_languages.pop(key, None)
+                api._catalog_song_statuses.pop(key, None)
+        if song and response.is_success:
+            value = response.headers.get("Content-Language")
+            language = validate_language_tag(value.strip(" \t")) if isinstance(value, str) else None
+            api._catalog_song_statuses[key] = response.status_code
+            if language:
+                api._catalog_content_languages[key] = language
+            # The public maps are last-response diagnostics only. A lookup may
+            # yield again during parsing, so keep its evidence request-local.
+            if (evidence := _song_evidence.get()) is not None:
+                # The pinned model requires album/artist relationships. Retain
+                # a safe preview even if its parser rejects the response.
+                from music_qa import catalog_track_fields
+
+                preview = None
+                try:
+                    rows = response.json().get("data")
+                    if isinstance(rows, list):
+                        for row in rows:
+                            if isinstance(row, dict) and row.get("id") == key[1]:
+                                preview = catalog_track_fields(row)
+                                break
+                except (ValueError, AttributeError):
+                    pass
+                evidence[key] = (response.status_code, language, preview)
         if check_status:
             # The pinned API indexes data[0] before fetching continuation pages.
             # Only the initial catalog response can establish resource absence.
@@ -173,6 +244,96 @@ def guard_web_requests(api, *, check_status=True):
 
 def _http_status(error: Exception) -> int | None:
     return getattr(getattr(error, "response", None), "status_code", None)
+
+
+def _request_failure(error):
+    if hasattr(error, "last_attempt"):  # Tenacity wraps exhausted transport retries.
+        error = error.last_attempt.exception() or error
+    timeout = isinstance(error, TimeoutError) or type(error).__name__.endswith("Timeout")
+    return _http_status(error) or ("timeout" if timeout else "request_failed")
+
+
+async def _playable(api, song_id, storefront, account_regions, checked_regions):
+    if storefront in account_regions:
+        return storefront  # The song GET already confirmed this catalog.
+    for region in account_regions:
+        try:
+            response = await api._request("HEAD", f"https://amp-api.music.apple.com/v1/catalog/{region}/songs/{song_id}")
+            checked_regions[region] = response.status_code
+            if response.status_code == 200:
+                return region
+        except asyncio.CancelledError:
+            checked_regions[region] = "timeout"
+            raise
+        except Exception as error:
+            checked_regions[region] = _request_failure(error)
+    if account_regions and all(checked_regions[region] == 404 for region in account_regions):
+        raise TrackNotFoundError("The track is unavailable in the signed-in Apple Music catalogs",
+                                 reason="unavailable_in_account_region")
+    raise QualityReferenceError("Account storefront availability could not be verified", reason="quality_lookup_failed")
+
+
+async def inspect_catalog_track(api, wrapper, song_id, storefront, language, account_regions, fetch_manifest):
+    """Share the link-catalog, availability and manifest checks with standalone QA."""
+    from music_qa import catalog_track_fields, inspect_source
+
+    storefront = normalize_region(storefront)
+    account_regions = normalize_regions(account_regions)
+    if not storefront or language is not None and not validate_language_tag(language):
+        raise QualityReferenceError("Invalid catalog region or language", reason="quality_lookup_failed")
+    checked_regions = {}
+    stage = "link_catalog"
+    catalog = header = availability = None
+
+    def source():
+        return build_source_info(link_region=storefront, account_regions=account_regions, catalog_region=storefront,
+                                 availability_region=availability, requested_language=language,
+                                 response_content_language=header, returned_labels=catalog, lookup_stage=stage,
+                                 lookup_checks=checked_regions, catalog_returned=catalog is not None)
+
+    try:
+        async with asyncio.timeout(75):
+            evidence = {}
+            key = (storefront, song_id)
+            token = _song_evidence.set(evidence)
+            try:
+                raw = await api.get_song_info(song_id, storefront, language)
+            except Exception:
+                if key in evidence:
+                    checked_regions[storefront], header, catalog = evidence[key]
+                raise
+            finally:
+                _song_evidence.reset(token)
+            if isinstance(raw, dict) and isinstance(raw.get("data"), list):
+                raw = next((row for row in raw["data"] if isinstance(row, dict) and row.get("id") == song_id), None)
+            if raw is None:
+                checked_regions[storefront] = "empty"
+                raise TrackNotFoundError("The track was not found in the link catalog", reason="not_found_in_link_catalog")
+            checked_regions[storefront], header, _ = evidence.get(key, ("found", None, None))
+            catalog = catalog_track_fields(raw)
+            stage = "account_catalog"
+            availability = await _playable(api, song_id, storefront, account_regions, checked_regions)
+            stage = "manifest"
+            master_url = await wrapper.m3u8(song_id)
+            result = await inspect_source(song_id, raw, master_url, fetch_manifest, storefront=storefront,
+                                          language=language, account_regions=account_regions, source_info=source())
+            return result, raw, master_url
+    except Exception as error:
+        if stage == "link_catalog":
+            checked_regions.setdefault(storefront, _request_failure(error))
+            if checked_regions[storefront] == 404:
+                error = TrackNotFoundError("The track was not found in the link catalog",
+                                           reason="not_found_in_link_catalog")
+        if not (isinstance(error, TrackNotFoundError)
+                or isinstance(error, QualityReferenceError) and error.reason in
+                {"quality_lookup_failed", "alac_excluded_by_limits"}):
+            error = QualityReferenceError("The source quality lookup could not complete", reason="quality_lookup_failed")
+        provenance = source()
+        error.lookup_details = {"lookup_stage": stage, "checked_regions": checked_regions,
+                                "lookup_checks": provenance["lookup_checks"], "source": provenance}
+        if catalog is not None:
+            error.lookup_details["catalog_preview"] = {**catalog, **provenance}
+        raise error from None
 
 
 class UpstreamSession:
@@ -193,6 +354,7 @@ class UpstreamSession:
         self.api = self.wrapper = None
         self.manifests = {}
         self.requested_language = None
+        self.account_regions = []
         try:
             with runtime.app_directory():
                 from src.logger import GlobalLogger
@@ -266,7 +428,8 @@ class UpstreamSession:
             return (await self.wrapper.status())["regions"]
 
         try:
-            return self._run(regions(), timeout=45)
+            self.account_regions = normalize_regions(self._run(regions(), timeout=45))
+            return self.account_regions
         except Exception:
             raise SessionUnavailableError("The wrapper session could not be verified") from None
 
@@ -281,7 +444,9 @@ class UpstreamSession:
                 parsed = parse_apple_music_url(resolved)
             if parsed is None or parsed.url_type == "artist":
                 raise UnsupportedLinkError("Use a song, album, or playlist link")
-            args = (parsed.target_id, parsed.storefront, self.requested_language or self.language)
+            language = self.requested_language or default_language_for_regions(
+                self.account_regions, configured_language=self.language, link_region=parsed.storefront)
+            args = (parsed.target_id, parsed.storefront, language)
             if parsed.url_type in {"song", "music-video"}:
                 tracks = [TrackSpec(parsed.target_id, parsed.storefront, parsed.url_type)]
             else:
@@ -303,6 +468,7 @@ class UpstreamSession:
     @staticmethod
     def _target_tracks(info, parsed: ParsedURL) -> list[TrackSpec]:
         item = info.data[0]
+        album_attr = item.attributes if parsed.url_type == "album" else None
         tracks = []
         for index, raw in enumerate(item.relationships.tracks.data or [], 1):
             attr = raw.attributes
@@ -310,51 +476,33 @@ class UpstreamSession:
             playlist = None
             if parsed.url_type == "playlist":
                 playlist = {"name": item.attributes.name, "curator": item.attributes.curatorName, "index": index}
-            tracks.append(TrackSpec(str(raw.id), parsed.storefront, kind, attr.name,
-                                    getattr(attr, "artistName", None), getattr(attr, "albumName", None),
-                                    getattr(attr, "discNumber", None), getattr(attr, "trackNumber", None), playlist))
+            title = safe_metadata_text(getattr(attr, "name", None))
+            album = safe_metadata_text(getattr(attr, "albumName", None) or getattr(album_attr, "name", None))
+            markers = extract_edition_markers(title=title, album=album, is_single=getattr(album_attr, "isSingle", None),
+                                              is_compilation=getattr(album_attr, "isCompilation", None))
+            tracks.append(TrackSpec(str(raw.id), parsed.storefront, kind, title,
+                                    safe_metadata_text(getattr(attr, "artistName", None)), album,
+                                    getattr(attr, "discNumber", None), getattr(attr, "trackNumber", None), playlist,
+                                    release_date=safe_metadata_text(getattr(attr, "releaseDate", None)),
+                                    edition=format_edition(markers),
+                                    album_artist=safe_metadata_text(getattr(album_attr, "artistName", None)
+                                                                    or getattr(attr, "albumArtist", None))))
         return tracks
 
-    async def _playable(self, song_id, storefront, account_regions):
-        if storefront in account_regions:
-            return
-        transient_error = None
-        for region in account_regions:
-            try:
-                await self.api._request("HEAD", f"https://amp-api.music.apple.com/v1/catalog/{region}/songs/{song_id}")
-                return
-            except Exception as error:
-                if _http_status(error) != 404:
-                    transient_error = error
-        if transient_error is not None:
-            raise transient_error
-        raise TrackNotFoundError("The track is unavailable in the signed-in Apple Music catalogs")
-
-    def inspect_track_quality(self, song_id: str, storefront: str, language: str, account_regions: list[str]) -> dict:
-        from music_qa import inspect_source
+    def inspect_track_quality(self, song_id: str, storefront: str, language: str | None, account_regions: list[str]) -> dict:
+        storefront = normalize_region(storefront)
 
         async def inspect():
             self.manifests.clear()
-            try:
-                raw = await self.api.get_song_info(song_id, storefront, language)
-            except Exception as error:
-                if _http_status(error) == 404:
-                    raise TrackNotFoundError("The track was not found in the link catalog") from None
-                raise
-            if raw is None:
-                raise TrackNotFoundError("The track was not found in the link catalog")
-            await self._playable(song_id, storefront, account_regions)
-            master_url = await self.wrapper.m3u8(song_id)
-            result = await inspect_source(song_id, raw, master_url, self._manifest, storefront=storefront,
-                                          language=language, account_regions=account_regions)
-            quality_spec(result)
+            result, raw, master_url = await inspect_catalog_track(
+                self.api, self.wrapper, song_id, storefront, language, account_regions, self._manifest)
             self.ripper._song_info_cache[(song_id, storefront, language)] = raw
             self.ripper._m3u8_cache.clear()
             self.ripper._m3u8_cache[song_id] = master_url
             return result
 
         try:
-            return self._run(inspect(), timeout=75)
+            return self._run(inspect(), timeout=80)
         except (TrackNotFoundError, QualityReferenceError):
             raise
         except Exception:
@@ -391,13 +539,13 @@ class UpstreamSession:
             await register(task)
 
         async def rip_song():
-            song = Song(id=track_spec.song_id, storefront=track_spec.storefront, url="", type=URLType.Song)
+            song = Song(id=track_spec.song_id, storefront=normalize_region(track_spec.storefront), url="", type=URLType.Song)
             # Catalog QA already established the track's availability in an account region.
             from src import rip
             original = rip.check_song_existence
 
             async def verified(song_id, storefront):
-                return (song_id, storefront) == (track_spec.song_id, track_spec.storefront)
+                return (song_id, storefront) == (track_spec.song_id, song.storefront)
 
             rip.check_song_existence = verified
             try:

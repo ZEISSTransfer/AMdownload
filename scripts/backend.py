@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.request
 
+from catalog_metadata import normalize_regions, redact_message
 from login_transport import GUEST_LOGIN_BLOCK, relay
 from service_control import GUEST_SERVICE_BLOCK
 from workspace_lock import workspace_lock
@@ -94,7 +95,7 @@ def _status():
             with OPENER.open(HTTP, timeout=2) as response:
                 data = json.load(response)
             result["ready"] = data.get("code") == 0
-            result["regions"] = data.get("data", {}).get("regions", [])
+            result["regions"] = normalize_regions(data.get("data", {}).get("regions")) if result["ready"] else []
         except (OSError, ValueError):
             pass
     return result
@@ -426,7 +427,7 @@ def _login():
                    and result.get("transport_ready") and not result.get("transport_protocol_error")
                    and not result.get("timed_out") and not result.get("cancelled"))
         if success:
-            print("Login component completed. The launcher will now verify the CN session.")
+            print("Login component completed. The launcher will now verify the Apple Music session.")
         else:
             print("Login did not complete. See reports/login-attempt.json for the last login phase.")
         return 0 if success else 1
@@ -450,7 +451,7 @@ def main():
         if action == "login":
             print("Login could not complete. Credentials have not been saved to a log.")
         else:
-            print(f"Backend error: {error}")
+            print(f"Backend error: {redact_message(error)}")
         return 1
 
 

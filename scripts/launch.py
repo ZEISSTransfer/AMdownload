@@ -8,6 +8,7 @@ from project_paths import APP, ROOT, FFMPEG_BIN, configure_environment, require_
 configure_environment()
 
 import backend
+from catalog_metadata import normalize_regions
 from task_store import ActiveInstanceError, RunLock
 
 
@@ -16,7 +17,7 @@ def run_tui(args):
         require_tools("ffmpeg.exe", "ffprobe.exe")
         _, owner, status = backend.acquire_backend()
         try:
-            if not status["regions"]:
+            if not normalize_regions(status.get("regions")):
                 print("No Apple Music account is available. Run Login-AMdownload.cmd locally first.")
                 return 1
             return subprocess.call([sys.executable, "-B", str(ROOT / "scripts" / "music_runtime.py"), *args], cwd=APP)
@@ -39,10 +40,11 @@ def main(argv=None):
         if code:
             return code
         _, owner, status = backend.acquire_backend()
-        if "cn" in status["regions"]:
-            print("The CN session is ready. No music has been downloaded.")
+        regions = normalize_regions(status.get("regions"))
+        if regions:
+            print(f"The Apple Music session is ready for {', '.join(regions)}. No music has been downloaded.")
         else:
-            print("CN is not available yet. Stop here and report the result; no music has been downloaded.")
+            print("No signed-in Apple Music regions are available. No music has been downloaded.")
             if owner:
                 backend.stop_if_owner(owner)
             return 1

@@ -1,6 +1,5 @@
 """Submit one Apple Music link, then validate and import only its tracked files."""
 
-import argparse
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict, fields
 import json
@@ -11,11 +10,14 @@ import subprocess
 import sys
 
 import backend
+from catalog_metadata import (CatalogParser, build_source_info, default_language_for_regions, extract_edition_markers,
+                              format_edition, normalize_regions, redact_message, report_safe, safe_metadata_text,
+                              source_fields, validate_language_tag)
 import library_index
-from music_qa import report_fields
+from music_qa import catalog_fields, report_fields
 from pipeline_source import (DownloadOutcome, ParsedURL, ResolvedTarget, SessionUnavailableError, TrackNotFoundError,
                              TrackSpec, UnsupportedLinkError, UpstreamSession, is_allowed_apple_redirect_url,
-                             parse_apple_music_url, submission_url)
+                             parse_apple_music_url, reference_url, submission_reference, submission_url)
 from project_paths import FFMPEG_BIN, ROOT, configure_environment, scoped
 import task_store
 import validate_audio as validation
@@ -94,7 +96,7 @@ class PipelineRunner:
         except Exception:
             raise SessionUnavailableError("The backend is unavailable", reason="backend_unavailable",
                                           retry_hint="Check Start-Backend.cmd and the backend logs, then retry.") from None
-        if not status.get("regions"):
+        if not normalize_regions(status.get("regions")):
             raise SessionUnavailableError("No Apple Music account is available")
 
     def online_session(self):
@@ -103,8 +105,7 @@ class PipelineRunner:
             if self._session is None:
                 self._session = (UpstreamSession(root=self.root, ffmpeg_bin=self.ffmpeg_bin)
                                  if self.session_factory is UpstreamSession else self.session_factory())
-            regions = [item.lower() for item in self._session.get_account_regions()
-                       if isinstance(item, str) and re.fullmatch(r"[A-Za-z]{2}", item)]
+            regions = normalize_regions(self._session.get_account_regions())
             if not regions:
                 raise SessionUnavailableError("No Apple Music account is available")
         except SessionUnavailableError:
@@ -117,8 +118,8 @@ class PipelineRunner:
         self._acquire_lock()
         url = submission_url(raw_url)
         parsed = parse_apple_music_url(url) if url else None
-        invalid_language = language and not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", language)
-        task = task_store.create_task_record(self.root, input_url=url, url_type=parsed.url_type if parsed else None,
+        invalid_language = language is not None and validate_language_tag(language) is None
+        task = task_store.create_task_record(self.root, reference=submission_reference(url), url_type=parsed.url_type if parsed else None,
                                              target_id=parsed.target_id if parsed else None,
                                              link_region=parsed.storefront if parsed else None,
                                              requested_language=None if invalid_language else language)
@@ -132,7 +133,7 @@ class PipelineRunner:
 
     def _resolve_task(self, task: dict):
         try:
-            url, language = task["input_url"], task["requested_language"]
+            url, language = reference_url(task.get("reference")), task.get("requested_language")
             parsed = parse_apple_music_url(url) if url else None
             if not url or (parsed and parsed.url_type == "artist"):
                 raise UnsupportedLinkError("Paste an Apple Music song, album, or playlist share link")
@@ -143,24 +144,37 @@ class PipelineRunner:
             else:
                 online = self.online_session()
                 session, regions = online
-                language = language or getattr(session, "language", "zh-Hans-CN")
-                task.update(requested_language=language, account_region=regions[0], account_regions=regions)
+                task.update(account_region=regions[0], account_regions=regions)
+                if parsed:
+                    language = language or default_language_for_regions(
+                        regions, configured_language=getattr(session, "language", None), link_region=parsed.storefront)
+                    task["requested_language"] = language
+                    task_store.save_task_record(self.root, task)
                 if isinstance(session, UpstreamSession):
                     session.requested_language = language
                 target = session.resolve_url(url)
+                task["requested_language"] = language or default_language_for_regions(
+                    regions, configured_language=getattr(session, "language", None), link_region=target.storefront)
         except validation.ValidationErrorBase as error:
             task.update(stage="resolve_pending" if error.retryable else "complete",
                         task_error={"reason": error.reason, "retryable": error.retryable,
-                                    "retry_hint": error.retry_hint, "error_type": type(error).__name__})
+                                    "retry_hint": error.retry_hint, "error_type": type(error).__name__,
+                                    **validation.lookup_failure_fields(error)})
             return
 
-        task.update(resolved_url=submission_url(target.url), url_type=target.url_type, target_id=target.target_id,
+        task.update(reference=submission_reference(target.url), url_type=target.url_type, target_id=target.target_id,
                     link_region=target.storefront, catalog_region=target.storefront, stage="tracks_pending")
         task.pop("task_error", None)
         if not target.tracks:
             task["task_error"] = {"reason": "no_tracks", "retryable": False}
         for spec in target.tracks:
             track = asdict(spec)
+            for key in ("title", "artist", "album", "release_date", "edition", "album_artist"):
+                track[key] = safe_metadata_text(track[key])
+            if playlist := track.get("playlist_info"):
+                track["playlist_info"] = {"name": safe_metadata_text(playlist.get("name")),
+                                          "curator": safe_metadata_text(playlist.get("curator")),
+                                          "index": playlist["index"]}
             track.update(task_id=task["task_id"], link_region=target.storefront, catalog_region=spec.storefront,
                          account_region=task["account_region"], account_regions=task["account_regions"],
                          requested_language=task["requested_language"], codec_id=None)
@@ -223,22 +237,62 @@ class PipelineRunner:
         artifacts = task_store.task_artifacts_dir(self.root, task["task_id"])
         return scoped(artifacts / "quality" / f"{track['song_id']}.json", artifacts, root=self.root)
 
+    def _apply_quality(self, track, quality, *, cached=False):
+        catalog = catalog_fields(quality)
+        source = build_source_info(link_region=track["link_region"], account_regions=track["account_regions"],
+                                   catalog_region=track["storefront"], requested_language=track["requested_language"],
+                                   response_content_language=quality.get("response_content_language"), returned_labels=catalog)
+        if cached and track.get("source"):
+            source.update(source_fields(track["source"]))
+        source.update(source_fields(quality))
+        source["link_region"] = track["link_region"]
+        if not cached and track.get("source") and track["source"] != source:
+            track.setdefault("previous_sources", []).append(track["source"])
+            for key in catalog_fields(track):
+                track.pop(key, None)
+        track.update(catalog, **source, source=source)
+        track.pop("catalog_preview", None)
+        track.pop("checked_regions", None)
+        selected = quality["selected_alac"]
+        track.update(codec_id=selected["codec_id"] if selected else None, expected=selected)
+        return source
+
+    @staticmethod
+    def _check_staged_reference(track, quality):
+        region = quality.get("catalog_region") or quality.get("storefront")
+        requested = quality.get("requested_language")
+        original = track.get("download_reference") or track
+        if (quality.get("song_id") != track["song_id"]
+                or region and str(region).lower() != track["storefront"]
+                or requested and str(requested).lower() != str(track.get("requested_language")).lower()
+                or original.get("codec_id") and original["codec_id"] != (quality.get("selected_alac") or {}).get("codec_id")
+                or original.get("title") and original["title"] != quality.get("title")
+                or original.get("title_sha256") != quality.get("title_sha256")):
+            raise validation.QualityReferenceError("The reference does not match the staged download",
+                                                   reason="quality_lookup_failed",
+                                                   retry_hint="Restore this task's original source report and retry.")
+
     def _inspect_quality(self, task, track, online):
         try:
             session, regions = online or self.online_session()
-            language = track.get("requested_language") or task["requested_language"] or session.language
+            language = track.get("requested_language") or task.get("requested_language") or default_language_for_regions(
+                regions, configured_language=getattr(session, "language", None), link_region=track["storefront"])
+            track.update(account_regions=regions, account_region=regions[0], requested_language=language)
+            task.update(account_regions=regions, account_region=regions[0])
             quality = session.inspect_track_quality(track["song_id"], track["storefront"], language, regions)
             validation.quality_spec(quality)
             if quality["song_id"] != track["song_id"]:
                 raise ValueError("The reference gives a different song ID")
             quality = report_fields(quality)
+            if track.get("staged_path"):
+                self._check_staged_reference(track, quality)
         except TrackNotFoundError:
             raise
         except validation.QualityReferenceError as error:
-            if error.reason == "alac_excluded_by_limits":
+            if error.reason in {"alac_excluded_by_limits", "quality_lookup_failed"}:
                 raise
             raise validation.QualityReferenceError("The source evidence is incomplete or inconsistent",
-                                                   reason="quality_lookup_failed") from None
+                                                   reason="quality_lookup_failed", lookup_details=error.lookup_details) from None
         except SessionUnavailableError as error:
             raise validation.QualityReferenceError("The Apple Music session is unavailable for source verification",
                                                    reason="quality_lookup_failed", retry_hint=error.retry_hint) from None
@@ -246,15 +300,9 @@ class PipelineRunner:
             raise validation.QualityReferenceError("The source lookup could not complete",
                                                    reason="quality_lookup_failed") from None
         path = self._quality_path(task, track)
+        quality.update(self._apply_quality(track, quality), storefront=track["catalog_region"])
         library_index.atomic_write_json(path, quality)
-        track.update(quality_report_path=str(path), account_regions=regions, account_region=regions[0],
-                     requested_language=language, catalog_region=track["storefront"])
-        for key in ("title", "artist", "album"):
-            if quality.get(key):
-                track[key] = quality[key]
-        selected = quality["selected_alac"]
-        if selected:
-            track.update(codec_id=selected.get("codec_id"), expected=selected)
+        track["quality_report_path"] = str(path)
         task_store.save_task_record(self.root, task)
         return quality, (session, regions)
 
@@ -272,8 +320,7 @@ class PipelineRunner:
                     validation.require_validation_tools(self.ffmpeg_bin)
                     quality = validation.read_quality(self._quality_path(task, track), root=self.root)
                     validation.quality_spec(quality)
-                    if quality.get("song_id") != track["song_id"]:
-                        raise validation.QualityReferenceError("The reference gives a different song ID")
+                    self._check_staged_reference(track, quality)
                 except validation.QualityReferenceError:
                     if not fetch_quality:
                         raise
@@ -297,12 +344,10 @@ class PipelineRunner:
                                                               selected, library_root=self.root / "library",
                                                               digest_fn=validation.digest)
             if entry:
-                self._set_outcome(track, "already_in_library")
-                track.update(library_path=entry["file"], sha256=entry["sha256"], metadata=entry["metadata"],
-                             audio=entry["audio"], validated_at_utc=entry["validated_at_utc"], indexed=True)
+                self._use_existing_entry(track, entry)
                 return
             validation.require_validation_tools(self.ffmpeg_bin)
-            spec = TrackSpec(**{field.name: track[field.name] for field in fields(TrackSpec)})
+            spec = TrackSpec(**{field.name: track[field.name] for field in fields(TrackSpec) if field.name in track})
             try:
                 outcome = session.download_track(spec, language=track["requested_language"], quality=quality)
             except validation.ValidationErrorBase:
@@ -313,6 +358,7 @@ class PipelineRunner:
             if outcome.staged_path:
                 staged = self._staged_path(task, outcome.staged_path)
                 track.update(staged_path=str(staged), stage="staged_pending_validation")
+                track["download_reference"] = {key: track.get(key) for key in ("title", "title_sha256", "codec_id", "source")}
                 if outcome.status == "needs_review":
                     self._save_validation(task, track, {
                         "file": str(staged), "status": "needs_review", "reason": outcome.reason,
@@ -330,6 +376,17 @@ class PipelineRunner:
                                   reason=outcome.reason or "download_output_missing", error_type=outcome.error_type,
                                   retry_hint="Check the Apple Music connection and retry.")
         except validation.ValidationErrorBase as error:
+            details = validation.lookup_failure_fields(error)
+            if details:
+                if track.get("source"):
+                    track.setdefault("previous_sources", []).append(track["source"])
+                track.pop("catalog_preview", None)
+                for key in (*catalog_fields(track), "expected", "codec_id", "quality_report_path"):
+                    track.pop(key, None)
+                track.update(details.get("source", {}))
+                track.update(details)
+                if preview := details.get("catalog_preview"):
+                    track.update(catalog_fields(preview))
             if staged and staged.is_file():
                 self._save_validation(task, track, validation.failure_record(staged, error))
             else:
@@ -343,6 +400,26 @@ class PipelineRunner:
                               retry_hint="Retry this track after checking the source metadata.")
         finally:
             task_store.save_task_record(self.root, task)
+
+    def _use_existing_entry(self, track, entry):
+        metadata = {key: safe_metadata_text(entry["metadata"].get(key)) or "" for key in ("title", "artist", "album")}
+        tags = assets = None
+        try:
+            # Sidecars can change independently of the verified audio digest.
+            inspected = validation.inspect_library_artifact(Path(entry["file"]), root=self.root)
+            tags, assets = inspected["tags"], inspected["assets"]
+            metadata.update((key, tags[key]) for key in metadata if tags.get(key))
+        except (OSError, RuntimeError, ValueError) as error:
+            track["artifact_inspection_error"] = type(error).__name__
+        existing_source = source_fields(entry.get("source") or {})
+        edition = (tags or {}).get("edition") or (existing_source.get("returned_labels") or {}).get("edition")
+        if not edition:
+            edition = format_edition(extract_edition_markers(title=metadata["title"], album=metadata["album"]))
+        self._set_outcome(track, "already_in_library")
+        track.update(library_path=entry["file"], existing_library_path=entry["file"], sha256=entry["sha256"],
+                     metadata=metadata, audio=entry["audio"],
+                     validated_at_utc=entry["validated_at_utc"], indexed=True, tags=tags, assets=assets,
+                     tag_warnings=entry.get("tag_warnings", []), existing_edition=edition, existing_source=existing_source or None)
 
     def _staged_path(self, task, path: Path) -> Path:
         staging = self.root / "staging"
@@ -375,10 +452,12 @@ class PipelineRunner:
                           retry_hint=record.get("retry_hint"))
         for key in ("destination", "library_path", "existing_library_path", "quarantine_path", "sha256", "metadata",
                     "audio", "validated_at_utc", "indexed", "imported", "audio_moved", "sidecar_errors", "pending_sidecars",
-                    "failed_checks", "file_unchanged_by_import", "recovered_index", "source", "error_message",
-                    "prior_index_entry"):
+                    "failed_checks", "file_unchanged_by_import", "recovered_index", "error_message",
+                    "prior_index_entry", "tags", "assets", "tag_warnings", "tag_expectations"):
             if key in record:
                 track[key] = record[key]
+        if record.get("actual"):
+            track["audio"] = record["actual"]
         if record.get("stage"):
             track["stage"] = record["stage"]
         if "retained_in_staging" in record:
@@ -386,6 +465,8 @@ class PipelineRunner:
         task_store.save_task_record(self.root, task)
 
     def _save_validation(self, task, track, record):
+        if track.get("source"):
+            record["source"] = track["source"]
         self._apply_validation(task, track, record)
         directory = task_store.task_artifacts_dir(self.root, task["task_id"]) / "validation"
         attempt = task["attempt_count"]
@@ -394,13 +475,12 @@ class PipelineRunner:
             if not path.exists():
                 break
             attempt += 1
-        library_index.atomic_write_json(path, {"song_id": track["song_id"], **record})
+        library_index.atomic_write_json(path, report_safe({"song_id": track["song_id"], **record}))
         track["validation_report_path"] = str(path)
         track.setdefault("validation_reports", []).append(str(path))
 
     def _validate_and_import_track(self, task, track, path, quality):
-        source = {key: track[key] for key in ("link_region", "account_regions", "account_region", "catalog_region",
-                                             "requested_language")}
+        source = self._apply_quality(track, report_fields(quality), cached=True)
         record = validation.validate_staged_file(path, quality_data=quality, root=self.root, ffmpeg_bin=self.ffmpeg_bin,
                                                  task_id=task["task_id"], source_info=source, index_writer=self.index_writer,
                                                  sidecar_transfer=self.sidecar_transfer,
@@ -416,7 +496,8 @@ class PipelineRunner:
         if pending is None and destination is not None:
             pending = {key: track.get(key) for key in ("song_id", "staged_path", "library_path", "sha256", "metadata",
                                                        "audio", "validated_at_utc", "task_id", "codec_id", "source",
-                                                       "pending_sidecars")}
+                                                       "pending_sidecars", "tags", "assets", "tag_warnings",
+                                                       "tag_expectations")}
             pending.update(destination=str(destination), index_written=track.get("indexed", False))
             if "prior_index_entry" in track:
                 pending["prior_index_entry"] = track["prior_index_entry"]
@@ -444,7 +525,7 @@ class PipelineRunner:
                 except OSError as error:
                     task["folder_open_error"] = type(error).__name__
         task_store.save_task_record(self.root, task)
-        return task
+        return report_safe(task)
 
     def open_task(self, task_id=None):
         task = (task_store.load_task_record(self.root, task_id) if task_id is not None
@@ -455,32 +536,147 @@ class PipelineRunner:
         return self.folder_opener(files, root=self.root) if files else []
 
 
+def _display_name(labels):
+    return " - ".join(filter(None, (labels.get("artist"), labels.get("title"))))
+
+
+def _release_details(track, tags):
+    details = []
+    for label, value in (("Album", track.get("album") or tags.get("album")),
+                         ("Edition", track.get("edition") or tags.get("edition"))):
+        if value:
+            details.append(f"{label} {value}")
+    for label, key in (("Disc", "disc"), ("Track", "track")):
+        number = tags.get(f"{key}_number") or track.get(f"{key}_number")
+        total = tags.get(f"{key}_count") if tags.get(f"{key}_number") else track.get(f"{key}_count")
+        if number:
+            details.append(f"{label} {number}/{total}" if total else f"{label} {number}")
+    if date := track.get("release_date"):
+        details.append(f"Release date {date}")
+    if (album_date := track.get("album_release_date") or tags.get("album_release_date")) and album_date != date:
+        details.append(f"Album date {album_date}")
+    return details
+
+
+def _asset_status(asset):
+    embedded = asset.get("embedded")
+    parts = []
+    if isinstance(embedded, list) and embedded:
+        formats = ", ".join(dict.fromkeys(item["format"].upper() for item in embedded))
+        parts.append(f"embedded ({formats})")
+    elif isinstance(embedded, dict) and embedded.get("present"):
+        parts.append("embedded")
+    if formats := ", ".join(dict.fromkeys(item["format"].upper() for item in asset.get("sidecars", []) if item["bytes"])):
+        parts.append(f"sidecar ({formats})")
+    return " + ".join(parts) or "missing"
+
+
+def _source_lines(source, *, show_lookup=False):
+    lines = []
+    if source.get("link_region"):
+        regions = ", ".join(source.get("account_regions") or []).upper()
+        parts = [f"Link region {source['link_region'].upper()}", f"Account regions {regions or 'unavailable'}"]
+        if region := source.get("catalog_region"):
+            parts.append(f"Catalog region {region.upper()}")
+        if region := source.get("availability_region"):
+            parts.append(f"Availability region {region.upper()}")
+        lines.append(" | ".join(parts))
+    if source.get("requested_language") or source.get("returned_language"):
+        requested = source.get("requested_language") or "default"
+        returned = source.get("returned_language") or "unknown"
+        basis = {"content_language": "Content-Language header",
+                 "catalog_default_inferred": "inferred catalog default"}.get(source.get("returned_language_basis"))
+        details = [basis] if basis else []
+        if source.get("catalog_language_supported") is False:
+            details.append("exact tag not listed")
+        if source.get("language_fallback"):
+            details.append("fallback")
+        suffix = f" ({', '.join(details)})" if details else ""
+        lines.append(f"Language {requested} → {returned}{suffix}")
+    if show_lookup and (stage := source.get("lookup_stage")):
+        lines.append(f"Lookup stage {stage}")
+        if checks := source.get("lookup_checks"):
+            lines.append("Region checks " + ", ".join(f"{region.upper()} {status}" for region, status in checks.items()))
+    return lines
+
+
 def format_task_summary(task: dict, *, other_staged_count: int = 0) -> str:
     lines = [f"[{task['status']}] {task['task_id']}", task["task_record_path"]]
     if task_error := task.get("task_error"):
         lines.append(task_error["reason"])
+        lines.extend(_source_lines(task_error.get("source") or task_error, show_lookup=True))
         if task_error.get("retry_hint"):
             lines.append(task_error["retry_hint"])
-    if task.get("link_region"):
-        regions = ", ".join(task.get("account_regions", []))
-        lines.append(f"Link region {task['link_region'].upper()} | Account regions {regions.upper() or 'unavailable'}")
+    if not task["tracks"] and not (task.get("task_error") or {}).get("source"):
+        lines.extend(_source_lines(task))
+    if task["status"] == "partial":
+        completed = sum(track["status"] in task_store.COMPLETE for track in task["tracks"])
+        total = sum(track["status"] != "skipped" for track in task["tracks"])
+        lines.append(f"Completed {completed}/{total} audio tracks")
     for track in task["tracks"]:
-        name = " - ".join(filter(None, (track.get("artist"), track.get("title")))) or track["song_id"]
-        album = track.get("album")
+        source = track.get("source") or track
+        labels = source.get("returned_labels") or {}
+        catalog = {**track, **labels}
+        name = _display_name(track) or _display_name(catalog) or track["song_id"]
         format_info = track.get("audio") or track.get("expected") or {}
-        details = [album] if album else []
-        if format_info.get("sample_rate") and format_info.get("bit_depth"):
-            codec = format_info.get("codec", "alac").upper()
-            details.append(f"{codec} {format_info['bit_depth']}-bit / {format_info['sample_rate'] / 1000:g} kHz")
+        details = [name]
+        if type(format_info.get("sample_rate")) is int and format_info.get("sample_rate") and format_info.get("bit_depth"):
+            codec = (format_info.get("codec") or ("unknown" if track.get("audio") else "alac")).upper()
+            basis = "measured" if track.get("audio") else "source"
+            details.append(f"{codec} {format_info['bit_depth']}-bit / {format_info['sample_rate'] / 1000:g} kHz ({basis})")
+        elif track.get("audio") and format_info.get("codec"):
+            details.append(f"{format_info['codec'].upper()} (measured)")
+        details.append(f"[{track['status']}]")
         if track.get("reason"):
             details.append(track["reason"])
-        suffix = f" ({' · '.join(details)})" if details else ""
-        lines.append(f"  [{track['status']}] {name}{suffix}")
+        lines.append("  " + " · ".join(details))
+        tags = track.get("tags") or {}
+        existing_hit = track["status"] == "already_in_library"
+        details = _release_details(catalog, {} if existing_hit else tags)
+        if labels:
+            details.insert(0, "Catalog returned labels")
+            if (returned_name := _display_name(labels)) and returned_name != name:
+                details.insert(1, returned_name)
+            if catalog.get("album_artist") and catalog.get("album_artist") != tags.get("album_artist"):
+                details.append(f"Album artist {catalog['album_artist']}")
+        if details == ["Catalog returned labels"]:
+            lines[-1] += " · Catalog returned labels"
+        elif details:
+            lines.append("    " + " · ".join(details))
+        if existing_hit:
+            existing = track.get("metadata") or {}
+            details = [_display_name(existing), *_release_details(
+                {**existing, "edition": track.get("existing_edition"), "release_date": tags.get("purchase_date")}, tags)]
+            lines.append("    Existing library labels · " + " · ".join(filter(None, details)))
+            if region := (track.get("existing_source") or {}).get("catalog_region"):
+                lines.append(f"    Existing library catalog region {region.upper()}")
+        if assets := track.get("assets"):
+            lines.append(f"    Cover {_asset_status(assets.get('cover') or {})} | Lyrics {_asset_status(assets.get('lyrics') or {})}")
+        if error_type := track.get("artifact_inspection_error"):
+            lines.append(f"    Existing file tags and assets could not be read ({error_type}).")
+        tag_values = tags or track
+        key_tags = [f"{label} {tag_values[key]}" for key, label in (
+            ("album_artist", "Album artist"), ("isrc", "ISRC"), ("upc", "UPC"), ("record_label", "Record label"),
+            ("content_rating", "Content rating"), ("composer", "Composer"), ("copyright", "Copyright"),
+            ("song_id", "Song ID"), ("album_id", "Album ID"), ("artist_id", "Artist ID"))
+                    if tag_values.get(key) and not (key == "album_artist" and labels and not tags)]
+        if genres := tag_values.get("genre_names"):
+            key_tags.append("Genres " + ", ".join(genres))
+        if key_tags:
+            lines.append("    " + ("File tags" if tags else "Catalog tags") + " · " + " · ".join(key_tags))
+        if warnings := track.get("tag_warnings"):
+            prefix = "Tag warnings at import" if existing_hit else "Tag warnings"
+            lines.append(f"    {prefix} · " + " · ".join(warnings))
+        lookup_failed = track["status"] == "not_found" or track.get("reason") in {
+            "quality_lookup_failed", "alac_excluded_by_limits"}
+        lines.extend("    " + line for line in _source_lines(
+            source, show_lookup=lookup_failed))
         path = track.get("library_path") or track.get("quarantine_path") or track.get("staged_path")
-        if path:
+        existing_path = track.get("existing_library_path")
+        if path and path != existing_path:
             lines.append(f"    {path}")
-        if track.get("existing_library_path"):
-            lines.append(f"    Existing library file {track['existing_library_path']}")
+        if existing_path:
+            lines.append(f"    Existing library file {existing_path}")
         if track.get("failed_checks"):
             lines.append(f"    Failed checks {', '.join(track['failed_checks'])}")
         for sidecar in track.get("sidecar_errors", []):
@@ -493,7 +689,7 @@ def format_task_summary(task: dict, *, other_staged_count: int = 0) -> str:
         lines.extend(("Retry this task", task["retry_hint"]))
     if other_staged_count:
         lines.append(f"Other tasks have {other_staged_count} staged audio files.")
-    return "\n".join(lines)
+    return redact_message("\n".join(lines))
 
 
 def _display_summary(root: Path, task: dict) -> str:
@@ -507,7 +703,7 @@ def _display_summary(root: Path, task: dict) -> str:
 
 def _print_tasks(tasks):
     for task in tasks:
-        target = task.get("resolved_url") or task.get("input_url") or "Invalid link"
+        target = (f"{task['url_type']} {task['target_id']}" if task.get("target_id") else "Unresolved link")
         print(f"{task['task_id']} [{task['status']}] {target} ({task['summary']['retryable']} retryable)")
     if not tasks:
         print("No task records yet.")
@@ -554,7 +750,7 @@ def run_interactive(runner: PipelineRunner, *, language=None) -> int:
 def main(action: str, argv: list[str], *, root: Path = ROOT) -> int:
     if action == "run" and argv and argv[0] in {"retry", "tasks", "open"}:
         action, argv = argv[0], argv[1:]
-    parser = argparse.ArgumentParser(prog=f"launch.py {action}")
+    parser = CatalogParser(prog=f"launch.py {action}")
     parser.add_argument("--json", action="store_true", help="Print a structured result")
     if action in {"run", "retry"}:
         parser.add_argument("--open-folder", action="store_true")
@@ -587,6 +783,8 @@ def main(action: str, argv: list[str], *, root: Path = ROOT) -> int:
 
     link = None
     if action == "run":
+        if args.retry is not None and args.language is not None:
+            parser.error("Retries use the saved task language")
         if args.link and args.url or args.retry is not None and (args.link or args.url):
             parser.error("Choose one share link or one task to retry")
         link = args.link or args.url

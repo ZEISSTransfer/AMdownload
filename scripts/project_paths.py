@@ -39,6 +39,24 @@ def scoped(path: Path, base: Path, *, root: Path = ROOT) -> Path:
     return resolved
 
 
+def scoped_files(base: Path, pattern: str, *, root: Path = ROOT):
+    """Check each directory before descent, including Windows junctions."""
+    base = scoped(base, base, root=root)
+    if not base.exists():
+        return
+    directories = [base]
+    while directories:
+        directory = scoped(directories.pop(), base, root=root)
+        for candidate in directory.iterdir():
+            path = scoped(candidate, base, root=root)
+            if path != candidate:
+                continue
+            if path.is_dir():
+                directories.append(path)
+            elif path.match(pattern) and path.is_file():
+                yield path
+
+
 def require_tools(*names):
     missing = [name for name in names if not (FFMPEG_BIN / name).is_file()]
     if missing:

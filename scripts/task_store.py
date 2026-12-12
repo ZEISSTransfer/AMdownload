@@ -9,8 +9,9 @@ import re
 import secrets
 
 import backend
+from catalog_metadata import report_safe
 from library_index import atomic_write_json
-from project_paths import ROOT, scoped
+from project_paths import ROOT, scoped, scoped_files
 from workspace_lock import LockBusyError, workspace_lock
 
 COMPLETE = {"imported", "already_in_library"}
@@ -49,14 +50,14 @@ def task_staging_dir(root: Path, task_id: str) -> Path:
     return scoped(directory, directory, root=root)
 
 
-def create_task_record(root: Path, *, input_url: str | None, resolved_url=None, url_type=None,
+def create_task_record(root: Path, *, reference=None, url_type=None,
                        target_id=None, link_region=None, account_regions=None, catalog_region=None,
                        requested_language=None) -> dict:
     task_id = generate_task_id(root)
     return {"task_id": task_id, "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "task_record_path": str(task_record_path(root, task_id)),
-            "artifacts_dir": str(task_artifacts_dir(root, task_id)), "input_url": input_url,
-            "resolved_url": resolved_url, "url_type": url_type, "target_id": target_id,
+            "artifacts_dir": str(task_artifacts_dir(root, task_id)), "input_url": None,
+            "reference": reference, "url_type": url_type, "target_id": target_id,
             "link_region": link_region, "account_regions": account_regions or [],
             "account_region": account_regions[0] if account_regions else None,
             "catalog_region": catalog_region, "requested_language": requested_language,
@@ -106,7 +107,8 @@ def save_task_record(root: Path, task: dict) -> Path:
     else:
         task.pop("retry_hint", None)
     path = task_record_path(root, task["task_id"])
-    atomic_write_json(path, task)
+    task["signed_urls_saved"] = False
+    atomic_write_json(path, report_safe(task))
     return path
 
 
@@ -115,7 +117,12 @@ def load_task_record(root: Path, task_id: str) -> dict:
     if (not isinstance(data, dict) or data.get("task_id") != task_id
             or not isinstance(data.get("tracks"), list) or not isinstance(data.get("created_at_utc"), str)):
         raise ValueError("Invalid task record")
-    return data
+    if old_url := data.get("input_url"):
+        from pipeline_source import submission_reference
+        data["reference"] = submission_reference(old_url)
+    data["input_url"] = None
+    data.pop("resolved_url", None)
+    return report_safe(data)
 
 
 def list_task_records(root: Path, limit: int | None = 20) -> list[dict]:
@@ -142,8 +149,7 @@ def find_latest_task(root: Path) -> dict | None:
 def count_staged_audio(root: Path, *, exclude_paths: set[Path] | None = None) -> int:
     staging = scoped(root / "staging", root / "staging", root=root)
     excluded = {scoped(path, staging, root=root) for path in exclude_paths or ()}
-    candidates = (scoped(path, staging, root=root) for path in staging.rglob("*.m4a"))
-    return sum(path not in excluded and path.is_file() for path in candidates)
+    return sum(path not in excluded for path in scoped_files(staging, "*.m4a", root=root))
 
 
 class ActiveInstanceError(RuntimeError):

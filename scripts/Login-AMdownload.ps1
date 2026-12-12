@@ -4,4 +4,4 @@ $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Python -B "$PSScriptRoot\backend.py" start
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Output 'Check that the reported regions include cn. No music has been downloaded.'
+Write-Output 'Check that the reported regions include your signed-in account region. No music has been downloaded.'
