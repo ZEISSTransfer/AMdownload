@@ -22,6 +22,7 @@ import urllib.request
 
 from login_transport import GUEST_LOGIN_BLOCK, relay
 from service_control import GUEST_SERVICE_BLOCK
+from workspace_lock import workspace_lock
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND = ROOT / "backend" / "lite-e51e370a6b06"
@@ -75,7 +76,16 @@ def owner_alive(control):
     return bool(expected and identity(control.get("supervisor_pid", 0)) == expected)
 
 
+def _lifecycle():
+    return workspace_lock(ROOT, "backend-lifecycle.lock", wait=True)
+
+
 def status():
+    with _lifecycle():
+        return _status()
+
+
+def _status():
     control = read_json(CONTROL)
     result = {"running": owner_alive(control), "ready": False, "regions": [], "accelerator": control.get("accelerator")}
     if result["running"]:
@@ -211,7 +221,20 @@ def qemu_args(args_file, accelerator):
 
 
 def stop():
-    control = read_json(CONTROL)
+    with _lifecycle():
+        _stop(read_json(CONTROL))
+
+
+def stop_if_owner(expected_identity):
+    with _lifecycle():
+        control = read_json(CONTROL)
+        if not expected_identity or control.get("supervisor_identity") != expected_identity or not owner_alive(control):
+            return False
+        _stop(control)
+        return True
+
+
+def _stop(control):
     if not owner_alive(control):
         print("Backend is stopped.")
         return
@@ -325,9 +348,20 @@ def daemon():
 
 
 def start():
-    if owner_alive(read_json(CONTROL)):
-        print(json.dumps(status()))
-        return
+    _, _, result = acquire_backend()
+    print(json.dumps(result))
+
+
+def acquire_backend():
+    """Return ownership only for the child created inside this transition."""
+    with _lifecycle():
+        result = _status()
+        if result["running"]:
+            return False, None, result
+        return _start()
+
+
+def _start():
     with socket.socket() as check:
         try:
             check.bind(("127.0.0.1", 12340))
@@ -339,22 +373,33 @@ def start():
         child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "daemon"],
                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                  creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+    expected = identity(child.pid)
     for _ in range(240):
         if child.poll() is not None:
             raise RuntimeError("Backend exited before readiness; inspect the local backend logs")
-        result = status()
+        result = _status()
         if result["ready"]:
-            print(json.dumps(result))
-            return
+            current = read_json(CONTROL)
+            if (expected and current.get("supervisor_pid") == child.pid
+                    and current.get("supervisor_identity") == expected and owner_alive(current)):
+                return True, expected, result
+            raise RuntimeError("Backend supervisor changed during startup")
         time.sleep(0.5)
-    stop()
+    current = read_json(CONTROL)
+    if expected and current.get("supervisor_pid") == child.pid and current.get("supervisor_identity") == expected:
+        _stop(current)
     raise RuntimeError("Backend readiness timed out; login has not been attempted")
 
 
 def login():
+    with _lifecycle():
+        return _login()
+
+
+def _login():
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("Login must be opened by the owner in a local interactive console")
-    stop()
+    _stop(read_json(CONTROL))
     print("Enter credentials locally. This login session is not written to a log.")
     username = input("Apple ID: ").strip()
     password = getpass.getpass("Password (hidden): ")

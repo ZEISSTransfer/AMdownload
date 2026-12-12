@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "app" / "amd-e1fc954b1dcb"
@@ -21,6 +22,23 @@ def ffmpeg_directory():
 FFMPEG_BIN = ffmpeg_directory()
 
 
+def scoped(path: Path, base: Path, *, root: Path = ROOT) -> Path:
+    """Resolve a path within a project directory, including through Windows junctions."""
+    if os.name == "nt" and any(":" in part or Path(part).is_reserved()
+                                for part in path.parts if part != path.anchor):
+        raise ValueError("Windows devices and alternate data streams are outside the intended file scope")
+    project = root.resolve()
+    base = Path(os.path.abspath(base))
+    relative = base.relative_to(Path(os.path.abspath(root)))
+    boundary = base.resolve()
+    resolved = path.resolve()
+    if boundary != project / relative or not resolved.is_relative_to(boundary):
+        raise ValueError("File operation escaped the intended project directory")
+    if os.name == "nt" and any(":" in part for part in resolved.relative_to(boundary).parts):
+        raise ValueError("Alternate data streams are outside the intended file scope")
+    return resolved
+
+
 def require_tools(*names):
     missing = [name for name in names if not (FFMPEG_BIN / name).is_file()]
     if missing:
@@ -29,6 +47,9 @@ def require_tools(*names):
 
 
 def configure_environment():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     os.environ.update({key: str(value) for key, value in {
         "TEMP": ROOT / "tmp", "TMP": ROOT / "tmp", "TMPDIR": ROOT / "tmp",
         "PIP_CACHE_DIR": ROOT / "cache" / "pip", "UV_CACHE_DIR": ROOT / "cache" / "uv",

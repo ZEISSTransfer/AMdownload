@@ -8,10 +8,26 @@ from project_paths import APP, ROOT, FFMPEG_BIN, configure_environment, require_
 configure_environment()
 
 import backend
+from task_store import ActiveInstanceError, RunLock
 
 
-def main():
-    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+def run_tui(args):
+    with RunLock(ROOT):
+        require_tools("ffmpeg.exe", "ffprobe.exe")
+        _, owner, status = backend.acquire_backend()
+        try:
+            if not status["regions"]:
+                print("No Apple Music account is available. Run Login-AMdownload.cmd locally first.")
+                return 1
+            return subprocess.call([sys.executable, "-B", str(ROOT / "scripts" / "music_runtime.py"), *args], cwd=APP)
+        finally:
+            if owner:
+                backend.stop_if_owner(owner)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    action, *args = argv or ["status"]
     if action == "start":
         backend.start()
     elif action == "stop":
@@ -22,24 +38,19 @@ def main():
         code = backend.login()
         if code:
             return code
-        backend.start()
-        if "cn" in backend.status()["regions"]:
+        _, owner, status = backend.acquire_backend()
+        if "cn" in status["regions"]:
             print("The CN session is ready. No music has been downloaded.")
         else:
             print("CN is not available yet. Stop here and report the result; no music has been downloaded.")
-            backend.stop()
+            if owner:
+                backend.stop_if_owner(owner)
             return 1
-    elif action == "client":
-        require_tools("ffmpeg.exe", "ffprobe.exe")
-        backend.start()
-        if "cn" not in backend.status()["regions"]:
-            backend.stop()
-            print("No CN account session is available. Open Login-AMdownload.cmd locally first.")
-            return 1
-        try:
-            return subprocess.call([sys.executable, "-B", "main.py"], cwd=APP)
-        finally:
-            backend.stop()
+    elif action == "tui":
+        return run_tui(args)
+    elif action in {"run", "retry", "tasks", "open", "client"}:
+        import pipeline
+        return pipeline.main("run" if action == "client" else action, args)
     else:
         raise RuntimeError("Unknown launcher action")
     return 0
@@ -51,7 +62,13 @@ if __name__ == "__main__":
     except (KeyboardInterrupt, EOFError):
         print("Local input cancelled. No automatic login retry will be made.")
         raise SystemExit(130)
+    except ActiveInstanceError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(2)
+    except (LookupError, FileNotFoundError):
+        print("No matching task or file is available. Use launch.py tasks to list recent submissions.", file=sys.stderr)
+        raise SystemExit(1)
     except Exception as error:
         print("Login did not complete; credentials were not written to a log." if len(sys.argv) > 1 and sys.argv[1] == "login"
-              else f"Startup error: {error}")
+              else f"Startup error ({type(error).__name__}).", file=sys.stderr)
         raise SystemExit(1)

@@ -53,13 +53,13 @@
 ```mermaid
 flowchart LR
     A[Setup-AMdownload.ps1<br/>拉取并校验固定依赖] --> B[Login-AMdownload.cmd<br/>本地 QEMU 登录与 2FA]
-    B --> C[Start-AMdownload.cmd<br/>AppleMusicDecrypt TUI]
-    C -->|默认最高可用 ALAC| D[(staging/ 暂存区)]
-    D --> E[Validate-And-Import.cmd<br/>源规格查询 + ffprobe + 全曲解码]
-    E -->|全部校验通过| F[(library/ 本地曲库<br/>+ library-index.json)]
-    E -->|源查询失败| D
-    E -->|文件校验失败| G[(quarantine/ 隔离区)]
-    F --> H[Play-Library.cmd<br/>或第三方播放器离线播放]
+    B --> C[Start-AMdownload.cmd<br/>单入口主链路]
+    C -->|严格 ALAC 至任务专属暂存| D[源规格核对 + ffprobe + 全曲解码]
+    D -->|全部校验通过| E[(library/ + library-index.json<br/>+ reports/tasks/&lt;task_id&gt;.json)]
+    D -->|缺工具 / 源查询 / 写索引失败| F[(保留文件等待续验<br/>--retry &lt;task_id&gt;)]
+    D -->|音频本身不合格| G[(quarantine/ 隔离区)]
+    D -->|路径或索引冲突| H[needs_review 待复核<br/>不覆盖正式库]
+    E --> I[打开目标文件夹<br/>或 Play-Library.cmd]
 ```
 
 ---
@@ -69,7 +69,7 @@ flowchart LR
 - **支持系统**：Windows 10 / 11（x64）。
 - **订阅与地区**：当前版本面向拥有有效订阅的 **Apple Music 中国大陆区（`cn`）** 账号。
 - **音频规格**：当前默认采用严格 **ALAC** 策略（最高 24-bit / 192 kHz，关闭有损自动降级与自动修复），同时保存内嵌完整元数据、`.lrc` 歌词（含翻译与音译）及高分辨率 JPG 专辑封面。
-- **交互形态**：当前为命令行 / TUI 双入口形态（下载与验收入库分开执行）；遇目标路径已存在同名文件时会拒绝覆盖以保护曲库安全。后续版本规划见[发展路线图](#发展路线图)。
+- **交互形态**：现已提供单入口命令行与交互主入口（`Start-AMdownload.cmd`），一次贴链接即串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、断点重试与打开目标目录；上游 TUI（`launch.py tui` / `Start-AMdownload.ps1 -Tui`）、独立 `Validate-And-Import.cmd` 与 `Play-Library.cmd` 保留用于诊断或旧暂存处理。正式库已有文件绝不覆盖。后续 Stage 1 迭代（完整元数据与来源展示、去除剩余 `cn` 硬编码、PCM 去重与实机跨区验收）见[发展路线图](#发展路线图)。
 
 ---
 
@@ -125,15 +125,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 ### 4. 日常使用流程
 
 1. **首次登录或会话失效时**：双击 `Login-AMdownload.cmd`，在本地控制台按提示输入 Apple ID、密码及 6 位 2FA 验证码。登录完成后会自动核验账号会话状态。
-2. **查询音质与下载**：双击 `Start-AMdownload.cmd` 启动下载器界面：
-   - 查询可用音质：`qa <Apple Music 分享链接>`
-   - 下载曲目/专辑：`dl <Apple Music 分享链接>`
-   - 任务全部结束后按 `F10` 正常退出（后端会自动安全关闭）。
-3. **全曲验收并入库**：双击 `Validate-And-Import.cmd`（源规格查询需联网）：
-   - 校验通过的曲目移入 `library/`，并更新 `reports/library-index.json`；
-   - 因网络波动导致源规格查询失败的文件保留在 `staging/`，稍后重试即可；
-   - 损坏或不符合规格的文件会移入 `quarantine/` 隔离，方便人工排查。
-4. **本地播放**：双击 `Play-Library.cmd`，从曲库索引中选择已入库曲目直接播放（无需启动账号后端）；也可直接用 foobar2000、MusicBee 等第三方播放器打开 `library/` 目录。
+2. **单入口下载、验收并入库**：双击 `Start-AMdownload.cmd`（也可在命令行直接传入分享链接）：
+   - 粘贴 Apple Music 单曲、专辑或歌单分享链接；程序自动核对源档位、按任务隔离目录（`staging/.tasks/<task_id>/`）下载严格 ALAC、完成 `ffprobe` 与 `ffmpeg` 全曲解码校验、移入 `library/` 并更新 `reports/library-index.json`，同时写入独立任务记录 `reports/tasks/<task_id>.json`。
+   - 新任务绝不扫描或改动旧任务遗留在 `staging/` 的文件。
+   - 完成后输入 `o` / `open`（或命令行加 `--open-folder`）即可在资源管理器中定位目标文件或文件夹。
+   - 若遇到缺工具/工具异常退出、源查询临时失败、或移库后写索引/附属文件失败，程序会保留文件并给出可复制的重试命令（交互模式输入 `retry`，或运行 `Start-AMdownload.cmd --retry <task_id>`）；确认为损坏或非 ALAC 的文件会移入 `quarantine/` 隔离。
+   - 输入 `exit` 退出；仅当本次窗口自己启动了后端时才会自动安全关停（复用已有后端时不会误停）。
+3. **本地播放与诊断入口**：可直接用 foobar2000、MusicBee 等第三方播放器打开目标文件夹，或双击 `Play-Library.cmd` 离线试听。`Validate-And-Import.cmd` 仍可用于独立暂存补验，`scripts/Start-AMdownload.ps1 -Tui`（或 `-Legacy`）可启动带日志脱敏的上游诊断界面。
 
 ---
 
@@ -144,20 +142,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 | 入口文件 | 功能说明 |
 | --- | --- |
 | `Login-AMdownload.cmd` | 在本地交互窗口完成账号登录与双重认证，并验证会话可用性 |
-| `Start-AMdownload.cmd` | 自动启动本地后端并进入下载器界面，退出时自动安全关停后端 |
-| `Validate-And-Import.cmd` | 对 `staging/` 中的待验音频执行源规格核对、全曲解码验收并移入 `library/` |
+| `Start-AMdownload.cmd` | 单入口日常主程序：串联源核对、严格 ALAC 下载、全曲解码、入库、断点重试（`--retry`）与打开目标目录（`--open-folder`） |
+| `Validate-And-Import.cmd` | 独立验收与补记入口，兼容旧暂存文件并自动路由任务归属记录 |
 | `Play-Library.cmd` | 从 `reports/library-index.json` 选择已入库曲目，通过 `ffplay` 离线播放 |
 | `Start-Backend.cmd` / `Stop-Backend.cmd` | 手动单独启动或优雅停止本地 QEMU 账号后端 |
 
 ### 开发自检
 
-关闭后端后，在仓库根目录运行无账号合成曲库回归测试。
+关闭后端后，在仓库根目录运行无账号离线回归套件：
 
 ```powershell
-.\app\amd-e1fc954b1dcb\.venv\python.exe -B .\scripts\verify_synthetic_library.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_synthetic_library.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_pipeline.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
 ```
 
-测试使用本地 FFmpeg 验证两种 ALAC 规格入库、静音离线播放、异常文件隔离和防覆盖保护。结果以 JSON 输出，默认使用 D 盘 `tmp/` 下的隔离目录。可通过 `--work-dir` 指定 D 盘上的其他空目录，或通过 `--keep-temp` 保留成功的测试目录。失败时保留目录供排查。
+- `scripts/verify_synthetic_library.py`：在 D 盘 `tmp/` 隔离目录验证两种 ALAC 规格入库、静音离线播放、坏文件隔离、覆盖冲突保留、缺工具/缺源参考可续验、移库后写索引失败恢复、附属文件失败汇报及 Stage 0 旧索引兼容。
+- `scripts/verify_stage1_pipeline.py`：端到端离线验证单入口编排（任务隔离、独立任务记录、专辑选择性重试、媒体工具异常退出识别、旧任务重放防覆盖新索引、跨进程文件锁、后端所有权保护、UTF-8 输出、Explorer 路径定位及上游适配器子进程测试）。
+- `scripts/verify_stage1_adapter.py`：使用 Mock HTTP 传输离线验证真实锁定上游适配器（多会话 `Decryptor` 回收、集合根 404 与续页 404 区分、规格上限排除、专辑异常隔离、诊断界面日志脱敏与 MV 写入隔离）。
 
 `scripts/smoke_check.py` 记录后端就绪状态及加速模式，并核对下载器在已登录和未登录时报告的账号状态。`scripts/check_quarantine.py` 支持在全新的项目根目录中验证无效容器的隔离流程。
 
@@ -176,25 +178,30 @@ AMdownload/
 │   ├── DeploymentPackages.ps1    # 部署版本锁定信息与归档校验
 │   ├── Expand-DeploymentPackages.ps1 # 带路径安全检查的归档解压脚本
 │   ├── prepare.py                # 渲染本机配置与修补后端 initramfs
-│   ├── project_paths.py          # 项目相对路径与 FFmpeg 目录统一解析
-│   ├── launch.py                 # 统一启动器（登录、启停、客户端生命周期）
-│   ├── backend.py                # QEMU 后端守护进程、WHPX/TCG 自动切换与优雅停机
+│   ├── project_paths.py          # 项目相对路径、scoped() 路径边界校验与 FFmpeg 解析
+│   ├── launch.py                 # 统一启动器（run/retry/tasks/open/tui）与后端生命周期
+│   ├── pipeline.py               # 单入口任务编排、断点续验与 Explorer 目标定位
+│   ├── pipeline_source.py        # 分享链接解析与惰性上游 AppleMusicDecrypt 适配器
+│   ├── task_store.py             # 独立任务记录存储与单实例 RunLock
+│   ├── library_index.py          # 兼容 Stage 0 的原子曲库索引与待补记恢复日志
+│   ├── workspace_lock.py         # 跨 Windows 会话字节范围文件锁
+│   ├── backend.py                # QEMU 后端守护进程、WHPX/TCG 自动切换、所有权保护与优雅停机
 │   ├── login_transport.py        # 基于来宾内存文件的本地 2FA 通信中继
 │   ├── service_control.py        # 来宾服务进程组受限关闭脚本
-│   ├── validate_audio.py         # ffprobe 规格核对、FFmpeg 全曲解码与入库/隔离引擎
+│   ├── validate_audio.py         # ffprobe 规格核对、FFmpeg 全曲解码、隔离与断点补记引擎
 │   ├── music_qa.py               # 曲目目录与源音质规格查询（不保存签名 URL）
-│   ├── music_runtime.py          # 上游无头运行时封装
+│   ├── music_runtime.py          # 上游无头运行时封装与脱敏诊断界面
 │   ├── play_library.py           # 本地曲库简易播放菜单
-│   └── smoke_check.py 等         # 冒烟检查、坏文件隔离验证、离线播放验证与登录探针
+│   └── verify_*.py / smoke_check.py # 离线回归套件、冒烟检查、坏文件隔离与登录探针
 │
 │  以下目录在运行期按需生成，均已被 .gitignore 隔离，绝不纳入版本控制：
 ├── app/                          # 解压后的上游 AppleMusicDecrypt 运行时与独立 Python
 ├── backend/                      # 解压后的上游 wrapper-lite、QEMU 与本机账号盘 data.img
 ├── packages/                     # 下载并经 SHA-256 校验的上游 ZIP 归档缓存
-├── staging/                      # 待验收音频暂存区
+├── staging/                      # 待验收音频暂存区（含按任务隔离的 .tasks/<task_id>/）
 ├── library/                      # 通过全曲校验的正式本地曲库
 ├── quarantine/                   # 未通过验收的异常文件隔离区
-├── reports/                      # 版本锁定文件、曲库索引（library-index.json）与验收报告
+├── reports/                      # 版本锁定、曲库索引（library-index.json）、任务记录（tasks/）与验收报告
 ├── state/ & logs/ & cache/ & tmp/# 本地后端控制句柄、运行日志与隔离缓存
 ```
 
@@ -216,8 +223,8 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
 
 - [ ] 在固定构建产物于 2027-02-05 到期前，**验证 `wrapper-lite` 的后备来源**。在此期间保留通过校验的缓存。完成无账号验证，包括在干净的 Windows 路径下运行初始化与自检，以及用合成音频验证空曲库的归档流程。
-- [ ] **单次提交完成下载、验收与入库**：合并当前的下载与验收两步操作，贴一次链接即自动完成下载、源规格核对、全曲解码校验与入库，统一呈现「已入库」「已在曲库」或具体失败/重试原因；支持查询临时失败后的续验重试、同专辑共享封面安全归档，以及直接定位成品目录（替代当前的简易命令行播放菜单）。
-- [ ] **清晰来源、去重核对与跨区处理**：逐曲写清艺人、曲名、专辑/版本、实测 ALAC 规格，以及链接地区、账号地区和能确认的实际查询目录地区，首轮用国区单账号验证跨区链接。相同曲目 ID 加实际档位在核实原件后才跳过；若重复文件已落盘且规格相同，核对 PCM 一致后保留原件和标签，内容不同则标为待复核。已知仅有 AAC 时允许专辑按 `9/10` 等情况部分完成，与查询失败可重试明确区分。
+- [x] **单入口主链路与容错（已完成离线验收）**：已在 `Start-AMdownload.cmd` 串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、独立任务记录、断点续验重试（缺工具/异常退出/源查询失败/移库后写索引或附属文件失败）、跨会话运行锁与目标文件夹定位，同时保留 `Play-Library.cmd` 与脱敏诊断 TUI；实机真号验证随 Stage 1 其余条目一并收口。
+- [ ] **清晰来源、去重核对、专辑收尾与跨区验收**：补齐完整艺人/曲名/专辑版本/实测 ALAC 档位及链接区/账号区/实际查询目录区呈现，去除剩余写死的 `cn` 分支；实现按 ID + 档位去重、已落盘同档副本 PCM 核对与异档共存、专辑逐曲收尾后再处置共享封面及部分完成（如 `9/10`），最后完成国区单账号跨区三例实机回归验证。
 - [ ] **收拢首次上手体验，面向首轮真实试用**：整理从 GitHub 克隆、环境准备、首次 2FA 登录到首曲验真入库与按情境排错的清晰引导，让熟悉 GitHub 的 Windows 用户能够独立跑通整套流程。
 
 *首轮试用后的备选方向（暂不预先堆叠）*：诸如面向不支持 ALAC 设备/随身播放器的真无损 FLAC 校验导出、本地既有无损曲库批量体检或极简图形入口等能力，将完全基于真实使用反馈再决定是否排期。

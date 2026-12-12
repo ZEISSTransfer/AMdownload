@@ -13,7 +13,9 @@ from uuid import uuid4
 sys.dont_write_bytecode = True
 
 import backend
+import library_index
 from project_paths import FFMPEG_BIN, ROOT, configure_environment, require_tools
+import validate_audio
 
 
 STANDARD = (44100, 16)
@@ -90,9 +92,9 @@ def run(root, command, *, expected_code=0, extra_env=None):
     return result.stdout
 
 
-def run_script(root, name, *args, expected_code=0):
+def run_script(root, name, *args, expected_code=0, extra_env=None):
     return run(root, [sys.executable, "-B", str(root / "scripts" / name), *args],
-               expected_code=expected_code)
+               expected_code=expected_code, extra_env=extra_env)
 
 
 def require_backend_stopped(root):
@@ -101,10 +103,19 @@ def require_backend_stopped(root):
 $ErrorActionPreference = 'Stop'
 $scriptPath = [regex]::Escape($env:AMDOWNLOAD_SYNTHETIC_SUPERVISOR)
 $daemon = '(?:^|\s)"?' + $scriptPath + '"?\s+daemon\s*$'
-$active = Get-CimInstance Win32_Process -Property ExecutablePath,CommandLine | Where-Object {
-    $_.ExecutablePath -eq $env:AMDOWNLOAD_SYNTHETIC_QEMU -or $_.CommandLine -match $daemon
+try {
+    $active = Get-CimInstance Win32_Process -Property ExecutablePath,CommandLine | Where-Object {
+        $_.ExecutablePath -eq $env:AMDOWNLOAD_SYNTHETIC_QEMU -or $_.CommandLine -match $daemon
+    }
+} catch [Microsoft.Management.Infrastructure.CimException] {
+    if ($_.FullyQualifiedErrorId -notlike 'HRESULT 0x80041003,*') { throw }
+    # Restricted Windows sessions can deny WMI while allowing process enumeration.
+    $active = Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Where-Object {
+        -not $_.Path -or $_.Path -eq $env:AMDOWNLOAD_SYNTHETIC_QEMU
+    }
 }
 if ($active) { throw 'Stop the main workspace backend before running the synthetic regression.' }
+exit 0
 """
     run(root, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], extra_env={
         "AMDOWNLOAD_SYNTHETIC_SUPERVISOR": str(ROOT / "scripts" / "backend.py"),
@@ -126,7 +137,8 @@ def catalog_metadata(song_id):
 
 
 def ffmpeg(root, *args):
-    run(root, [str(FFMPEG_BIN / "ffmpeg.exe"), "-hide_banner", "-nostdin", "-v", "error", *args])
+    run(root, [str(FFMPEG_BIN / "ffmpeg.exe"), "-hide_banner", "-nostdin", "-v", "error",
+               "-protocol_whitelist", "file,pipe", *args])
 
 
 def make_audio(root, song_id, *, seconds=5, spec=STANDARD, frequency=440, codec="alac",
@@ -181,13 +193,18 @@ def write_quality(root, path, song_id, spec):
     folder = root / "reports" / "quality"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{song_id}.json").write_text(json.dumps(quality, indent=2), encoding="utf-8")
+    return quality
 
 
-def validate(root, path, *, import_files=True, expected_code=0):
+def validate(root, path, *, import_files=True, expected_code=0, extra_env=None):
     args = ["--import"] if import_files else []
-    run_script(root, "validate_audio.py", *args, str(path), expected_code=expected_code)
+    run_dir = root / "reports" / "validation" / "runs"
+    before = set(run_dir.glob("*.json"))
+    run_script(root, "validate_audio.py", *args, str(path), expected_code=expected_code, extra_env=extra_env)
     folder = root / "reports" / "validation"
     record, = read_json(folder / "latest-run.json")
+    new_run, = set(run_dir.glob("*.json")) - before
+    require(read_json(new_run) == [record], "The independent validation run differs from latest-run.json.")
     require(record["file"] == str(path), "The validation report names a different input.")
     if "song_id" in record:
         require(read_json(folder / f"{record['song_id']}.json") == record,
@@ -331,7 +348,21 @@ def verify_missing_id(root):
     song_id = "900000007"
     path = make_audio(root, song_id, include_id=False)
     write_quality(root, path, song_id, STANDARD)
-    return verify_rejection(root, path, error_type="RuntimeError")
+    return verify_rejection(root, path, error_type="FileDefectError")
+
+
+def verify_retention(root, path, status, reason, *, import_files=True, extra_env=None):
+    before = library_snapshot(root)
+    original = sha256(path)
+    record = validate(root, path, expected_code=1, import_files=import_files, extra_env=extra_env)
+    require(record["status"] == status and record["reason"] == reason and record["retained_in_staging"]
+            and not record["quarantined"] and sha256(path) == original and library_snapshot(root) == before,
+            f"The failed operation did not retain the original audio and library. {record}")
+    quarantine = root / "quarantine" / path.relative_to(root / "staging")
+    require(not quarantine.exists(), "A retryable or conflicting file entered quarantine.")
+    if status == "retryable":
+        require(record["retry_hint"] and record["retry_command"], "The retry instructions are missing.")
+    return record
 
 
 def verify_overwrite_protection(root):
@@ -342,16 +373,10 @@ def verify_overwrite_protection(root):
     before = library_snapshot(root)
     require_accepted(validate(root, path, import_files=False), STANDARD_ID)
     require(library_snapshot(root) == before, "Checking the duplicate changed the original library or index.")
-    result = verify_rejection(root, path, error_type="RuntimeError")
-    return {
-        **result,
-        "original_sha256": original_hash,
-        "duplicate_sha256": duplicate_hash,
-        "stage0_note": (
-            "Existing library file and index preserved; duplicate copy quarantined "
-            "(Stage 1 will replace quarantine with deduplication)"
-        ),
-    }
+    record = verify_retention(root, path, "needs_review", "destination_exists")
+    require(record["existing_library_path"] == str(original), "The existing library path was omitted.")
+    return {"exit_code": 1, "status": record["status"], "reason": record["reason"],
+            "original_sha256": original_hash, "duplicate_sha256": duplicate_hash, "staged_file_retained": True}
 
 
 def verify_missing_quality(root):
@@ -359,9 +384,107 @@ def verify_missing_quality(root):
     path = make_audio(root, song_id)
     require(not (root / "reports" / "quality" / f"{song_id}.json").exists(),
             "The missing-quality fixture must have no source reference.")
-    return {"song_id": song_id,
-            "without_import": verify_rejection(root, path, error_type="FileNotFoundError", import_files=False),
-            "with_import": verify_rejection(root, path, error_type="FileNotFoundError")}
+    for import_files in (False, True):
+        verify_retention(root, path, "retryable", "missing_quality_reference", import_files=import_files)
+    write_quality(root, path, song_id, STANDARD)
+    require_accepted(validate(root, path), song_id)
+    return {"song_id": song_id, "status_before_retry": "retryable", "imported_after_retry": True}
+
+
+def verify_missing_tool(root):
+    song_id = "900000009"
+    path = make_audio(root, song_id)
+    write_quality(root, path, song_id, STANDARD)
+    missing = root / "tmp" / "missing-media-tools"
+    missing.mkdir()
+    verify_retention(root, path, "retryable", "tool_unavailable", extra_env={"AMDOWNLOAD_FFMPEG_BIN": str(missing)})
+    require_accepted(validate(root, path), song_id)
+    return {"song_id": song_id, "status_before_retry": "retryable", "imported_after_retry": True}
+
+
+def seed_legacy_index(root, song_id=STANDARD_ID):
+    """Write the original five-key entry using a BOM as older deployments may do."""
+    path = make_audio(root, song_id, seconds=STANDARD_SECONDS)
+    quality = write_quality(root, path, song_id, STANDARD)
+    record = validate_audio.check(path, root=root, quality_data=quality)
+    require_accepted(record, song_id)
+    destination = validate_audio.move_audio_only(path, root / "library", root=root)
+    entry = {"file": str(destination), "sha256": sha256(destination), "metadata": record["metadata"],
+             "audio": record["actual"], "validated_at_utc": record["checked_at_utc"]}
+    index = root / "reports" / "library-index.json"
+    index.write_text(json.dumps({song_id: entry}, ensure_ascii=False), encoding="utf-8-sig")
+    return entry
+
+
+def verify_half_import(root):
+    song_id = "900000010"
+    path = make_audio(root, song_id)
+    quality = write_quality(root, path, song_id, STANDARD)
+    index_path = root / "reports" / "library-index.json"
+    before = index_path.read_bytes()
+
+    def fail_index(*_):
+        require(not path.exists(), "The write failure was injected before audio moved.")
+        require(library_index.find_pending_index(root, staged_path=path)["sha256"] == original,
+                "The recovery store was missing when the write failed.")
+        raise PermissionError("Synthetic index write failure")
+
+    original = sha256(path)
+    record = validate_audio.validate_staged_file(path, root=root, quality_data=quality, index_writer=fail_index)
+    destination = Path(record["destination"])
+    require(record["status"] == "retryable" and record["stage"] == "index_pending"
+            and sha256(destination) == original and index_path.read_bytes() == before,
+            "A half import lost the audio location or changed the index.")
+    recovered = validate(root, path)
+    require(recovered["recovered_index"] and recovered["indexed"] and recovered["imported"]
+            and read_json(index_path)[song_id]["sha256"] == original
+            and not library_index.load_pending_index(root), "Offline standalone recovery did not backfill the index.")
+    return {"song_id": song_id, "legacy_index_unchanged_on_failure": True, "recovered_index": True}
+
+
+def verify_legacy_index(root):
+    isolated = root / "legacy-index"
+    copy_scripts(isolated)
+    legacy = seed_legacy_index(isolated)
+    new_id = "900000011"
+    path = make_audio(isolated, new_id, seconds=STANDARD_SECONDS)
+    write_quality(isolated, path, new_id, STANDARD)
+    require_accepted(validate(isolated, path), new_id)
+    index = read_json(isolated / "reports" / "library-index.json")
+    require(index[STANDARD_ID] == legacy and len(index) == 2, "The original flat index entry changed.")
+    run_script(isolated, "playback_check.py")
+    result = read_json(isolated / "reports" / "independent-playback.json")
+    require(result["all_passed"] and len(result["checks"]) == 2, "Legacy playback did not pass for both entries.")
+    return {"legacy_entry_preserved": True, "playback_checks": len(result["checks"])}
+
+
+def verify_sidecar_failure(root):
+    song_id = "900000012"
+    path = make_audio(root, song_id)
+    lyrics = path.with_suffix(".lrc")
+    lyrics.write_text("[00:00.00]Synthetic lyrics\n", encoding="utf-8")
+    quality = write_quality(root, path, song_id, STANDARD)
+    from unittest.mock import patch
+
+    move = validate_audio._move_no_replace
+
+    def fail_lyrics(source, destination):
+        if source == lyrics:
+            raise PermissionError("Synthetic sidecar move failure")
+        move(source, destination)
+
+    with patch.object(validate_audio, "_move_no_replace", side_effect=fail_lyrics):
+        record = validate_audio.validate_staged_file(path, root=root, quality_data=quality)
+    destination = Path(record["destination"])
+    error, = record["sidecar_errors"]
+    require(record["stage"] == "sidecar_pending" and record["indexed"] and destination.is_file()
+            and error["source"] == str(lyrics) and error["target"] == str(destination.with_suffix(".lrc"))
+            and lyrics.is_file(), "The sidecar failure hid the already-moved audio or discarded the lyrics.")
+    recovered = validate(root, path)
+    require(recovered["imported"] and recovered["recovered_index"] and not lyrics.exists()
+            and destination.with_suffix(".lrc").is_file() and not library_index.load_pending_index(root),
+            "The standalone retry did not finish the sidecar transfer.")
+    return {"song_id": song_id, "audio_location_reported": True, "lyrics_recovered": True}
 
 
 def exercise(root, cases):
@@ -385,10 +508,20 @@ def exercise(root, cases):
     case("missing_song_id", verify_missing_id)
     case("same_path_overwrite_protection", verify_overwrite_protection)
     case("missing_quality", verify_missing_quality)
+    case("missing_tool_retains_staged_file", verify_missing_tool)
+    case("half_import_index_recovery", verify_half_import)
+    case("legacy_index_compatibility", verify_legacy_index)
+    case("sidecar_failure_reports_audio_location", verify_sidecar_failure)
+
+
+def cleanup_work_dir(work_dir):
+    require(work_dir.resolve(strict=True) == work_dir, "The work directory changed during verification.")
+    shutil.rmtree(work_dir)
 
 
 def main(args):
     report = {"all_passed": False, "work_dir": None, "temp_removed": False, "cases": {}}
+    work_dir = None
     try:
         work_dir = create_work_dir(args.work_dir)
         report["work_dir"] = str(work_dir)
@@ -398,13 +531,16 @@ def main(args):
         require_backend_stopped(work_dir)
         exercise(work_dir, report["cases"])
         require_backend_stopped(work_dir)
-        if not args.keep_temp:
-            require(work_dir.resolve(strict=True) == work_dir, "The work directory changed during verification.")
-            shutil.rmtree(work_dir)
-            report["temp_removed"] = True
         report["all_passed"] = True
     except (Exception, KeyboardInterrupt) as error:
         report["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        if work_dir is not None and not args.keep_temp:
+            try:
+                cleanup_work_dir(work_dir)
+                report["temp_removed"] = True
+            except (OSError, RuntimeError) as error:
+                report.update(all_passed=False, cleanup_error=f"{type(error).__name__}: {error}")
     print(json.dumps(report, indent=2))
     return 0 if report["all_passed"] else 1
 
