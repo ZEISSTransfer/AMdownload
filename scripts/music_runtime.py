@@ -8,7 +8,7 @@ import sys
 from uuid import uuid4
 
 from project_paths import APP, FFMPEG_BIN, ROOT, configure_environment, scoped
-from validate_audio import ToolUnavailableError, _run_media_tool, redact_message
+from validate_audio import FileDefectError, ToolUnavailableError, _probe_audio, _run_media_tool, catalog_id, redact_message
 
 configure_environment()
 sys.dont_write_bytecode = True
@@ -35,7 +35,7 @@ def app_directory():
 
 
 @contextmanager
-def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=None):
+def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=None, protected_paths=()):
     """Route the pinned ripper's FFmpeg calls and validate output before upstream opens it."""
     staging = staging or root / "staging"
     from src.mv import MVRipper
@@ -54,7 +54,11 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
         config = it(Config).download
         final = scoped(folder / (name + utils.get_suffix(codec, config.atmosConventToM4a)), staging, root=root)
         part = scoped(folder / (name + ".part"), staging, root=root)
-        scoped(final.with_stem(final.stem + "_prog"), staging, root=root)
+        progressive = scoped(final.with_stem(final.stem + "_prog"), staging, root=root)
+        if final in protected_paths or progressive in protected_paths:
+            raise FileExistsError("A sibling track owns this staged path")
+        if redact_message(final) != str(final):
+            raise ValueError("Sensitive staged path")
         scoped(folder / f"cover.{config.coverFormat}", staging, root=root)
         for suffix in (".lrc", ".ttml"):
             scoped(final.with_suffix(suffix), staging, root=root)
@@ -68,6 +72,20 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
         final, _ = paths(codec, metadata, playlist, create=False)
         if not final.is_file():
             return False
+        if codec.lower() == "alac":
+            # rip_song calls once before selecting the manifest and again with the tier set.
+            # SongMetadata has no channel count. Strict ALAC selection is stereo.
+            if not (metadata.song_id and metadata.bit_depth and metadata.sample_rate):
+                return False
+            try:
+                actual = _probe_audio(final, ffmpeg_bin)
+                if (actual["codec"] != "alac" or actual["sample_rate"] != int(metadata.sample_rate)
+                        or actual["bit_depth"] != int(metadata.bit_depth) or actual["channels"] != 2
+                        or catalog_id(final) != str(metadata.song_id)
+                        or not decode(final)):
+                    return False
+            except (FileDefectError, ValueError, TypeError):
+                return False
         if on_prepared:
             on_prepared(final)
         return True
@@ -86,12 +104,14 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
             proc = _run_media_tool("ffmpeg.exe", ["-nostdin", "-v", "error", "-i", str(path), "-fflags",
                                    "+bitexact", "-map_metadata", "0", "-c", "copy", str(temporary)],
                                    ffmpeg_bin=ffmpeg_bin, timeout=120)
-            if proc.returncode or not temporary.is_file():
+            if proc.returncode or proc.stderr.strip():
                 return False
+            if not temporary.is_file():
+                raise ToolUnavailableError("ffmpeg did not produce a remuxed file")
             os.replace(temporary, path)
             return True
-        except (OSError, ToolUnavailableError):
-            return False  # Upstream keeps the original container for strict decode validation.
+        except OSError:
+            raise ToolUnavailableError("Could not access the remux output") from None
         finally:
             temporary.unlink(missing_ok=True)
 

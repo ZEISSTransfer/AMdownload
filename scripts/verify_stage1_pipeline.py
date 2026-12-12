@@ -28,9 +28,9 @@ from project_paths import FFMPEG_BIN, require_tools, scoped
 from workspace_lock import LockBusyError, workspace_lock
 from task_store import ActiveInstanceError, RunLock, load_task_record, task_record_path
 import validate_audio as validation
-from verify_synthetic_library import (STANDARD, STANDARD_ID, add_rich_tags, cleanup_work_dir, copy_scripts, create_work_dir,
-                                     library_snapshot, make_audio, read_json, require, require_backend_stopped, run, run_script,
-                                     seed_legacy_index, sha256, write_quality)
+from verify_synthetic_library import (HI_RES, STANDARD, STANDARD_ID, add_rich_tags, cleanup_work_dir, copy_scripts,
+                                     create_work_dir, library_snapshot, make_audio, read_json, require, require_accepted,
+                                     require_backend_stopped, run, run_script, seed_legacy_index, sha256, write_quality)
 
 SONG = "910000001"
 ALBUM = "910000100"
@@ -94,11 +94,15 @@ class FakeSession:
         self.extras = None
         self.regions = ["cn"] if regions is None else regions
 
-    def fixture(self, song_id=SONG, *, seconds=2, codec="alac", truncated=False):
+    def fixture(self, song_id=SONG, *, seconds=2, codec="alac", truncated=False, spec=STANDARD, frequency=440,
+                relative_path=None, title=None):
         media = self.root / "fixtures"
         media.mkdir(exist_ok=True)
-        path = make_audio(media, song_id, seconds=seconds, codec=codec)
-        self.qualities[song_id] = write_quality(media, path, song_id, STANDARD)
+        path = make_audio(media, song_id, seconds=seconds, codec=codec, spec=spec, frequency=frequency,
+                          relative_path=relative_path, title=title)
+        self.qualities[song_id] = write_quality(media, path, song_id, spec)
+        if title is not None:
+            self.qualities[song_id]["title"] = title
         self.fixtures[song_id] = path
         if truncated:
             with path.open("r+b") as stream:
@@ -729,6 +733,587 @@ def album_mixed_outcomes_and_selective_retry(root):
     return {"first_attempt": statuses, "retried_tracks": 1}
 
 
+def dedupe_missing_file_reacquires_and_aac_never_hits_library(root):
+    session = FakeSession(root)
+    source = session.fixture()
+    index_path = scoped(root / "reports" / "library-index.json", root / "reports", root=root)
+    with runner(root, session) as pipeline:
+        original, = pipeline.submit_url(url())["tracks"]
+        before = library_snapshot(root)
+        existing, = pipeline.submit_url(url())["tracks"]
+        require(existing["status"] == "already_in_library" and existing["library_path"] == original["library_path"]
+                and session.download_calls == [SONG] and library_snapshot(root) == before, "A verified hit downloaded again.")
+    with runner(root, session, ffmpeg_bin=root / "tmp" / "missing-tools") as pipeline:
+        blocked, = pipeline.submit_url(url())["tracks"]
+    require(blocked["status"] == "retryable" and blocked["reason"] == "tool_unavailable"
+            and session.download_calls == [SONG] and library_snapshot(root) == before,
+            "A library hit skipped the validation tool requirement.")
+
+    original_path = scoped(Path(original["library_path"]), root / "library", root=root)
+    original_path.unlink()
+    renamed = scoped(source.with_name("reacquired.m4a"), root / "fixtures", root=root)
+    session.fixtures[SONG] = source.rename(renamed)
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(url())
+    reacquired, = task["tracks"]
+    index = read_json(index_path)
+    require(reacquired["status"] == "imported" and reacquired["library_path"] != str(original_path)
+            and reacquired["replaced_missing_library_path"] == str(original_path)
+            and reacquired["sha256"] == original["sha256"] and session.download_calls == [SONG, SONG]
+            and "Replaced missing library file" in format_task_summary(task)
+            and set(index) == {SONG} and index[SONG]["file"] == reacquired["library_path"]
+            and index_path.read_bytes() != before[1], "A missing indexed file was not reacquired and re-indexed.")
+
+    aac_id = "910000002"
+    relative = Path("Requested Album", "Same Name.m4a")
+    staged_aac = make_audio(root, aac_id, seconds=2, codec="aac", relative_path=relative)
+    library_aac = scoped(root / "library" / "Older Album" / staged_aac.name, root / "library", root=root)
+    library_aac.parent.mkdir()
+    shutil.copy2(staged_aac, library_aac)
+    index[aac_id] = {**index[SONG], "file": str(library_aac), "sha256": sha256(library_aac)}
+    library_index.save_index(index_path, index)
+    session.fixture(aac_id, relative_path=relative)
+    before = library_snapshot(root)
+    with (runner(root, session) as pipeline,
+          patch.object(validation, "_probe_audio", wraps=validation._probe_audio) as probe):
+        conflict, = pipeline.submit_url(url(aac_id))["tracks"]
+        require(sum(call.args[0] == library_aac for call in probe.call_args_list) == 2,
+                "Both lookup and import needed to probe the actual indexed codec.")
+    require(conflict["status"] == "needs_review" and conflict["reason"] == "existing_file_unverified"
+            and conflict["conflict_detail"] == "codec_is_not_alac" and conflict["existing_library_path"] == str(library_aac)
+            and conflict["audio"]["codec"] == "alac" and conflict["retained_in_staging"]
+            and Path(conflict["staged_path"]).is_file() and session.download_calls == [SONG, SONG, aac_id]
+            and library_snapshot(root) == before, "The AAC index entry bypassed validation or displaced the original.")
+    require_accepted(read_json(Path(conflict["validation_report_path"])), aac_id)
+    rejected = validation.validate_staged_file(staged_aac, root=root, quality_data=session.qualities[aac_id])
+    require(rejected["status"] == "quarantined" and rejected["actual"]["codec"] == "aac"
+            and rejected["checks"]["codec_is_alac"] is False and Path(rejected["quarantine_path"]).is_file()
+            and not staged_aac.exists() and library_snapshot(root) == before, "Direct staging validation accepted AAC.")
+    return {"verified_hit_skipped_download": True, "missing_reacquired": True, "indexed_aac": "needs_review",
+            "staged_aac": "quarantined"}
+
+
+def adversarial_index_and_staging(root):
+    session = FakeSession(root)
+    fixture = session.fixture()
+    quality = session.qualities[SONG]
+    tier = quality["selected_alac"]
+    with runner(root, session) as pipeline:
+        accepted, = pipeline.submit_url(url())["tracks"]
+    path = scoped(Path(accepted["library_path"]), root / "library", root=root)
+    index_path = scoped(root / "reports" / "library-index.json", root / "reports", root=root)
+    original = read_json(index_path)[SONG]
+    require(set(original) == {"file", "sha256", "metadata", "audio", "validated_at_utc", "codec_id", "task_id",
+                              "tags", "assets", "tag_warnings", "source"}, "Stage 1 entry shape changed.")
+    codec = tier["codec_id"]
+    composite = f"{SONG}::{codec}"
+    wrong_codec = "audio-alac-stereo-96000-24"
+    bad = {SONG: None, SONG + "0": original, SONG + "::": original, SONG + "::" + wrong_codec: original,
+           composite: {**original, "codec_id": wrong_codec}, composite + "::extra": original}
+    require(not library_index.matching_index_entries(bad, SONG)
+            and not library_index.other_tier_entries(bad, SONG, tier)
+            and not library_index.tier_matches({"audio": []}, None)
+            and not validation.inspect_existing_library_match(bad, SONG, tier, root=root)["match"],
+            "Malformed entries or prefix IDs matched a valid tier.")
+    pending = {"song_id": SONG, "codec_id": codec}
+    require(library_index.commit_pending_entry(index_path, pending, original) == (True, None),
+            "A legacy bare-key journal was not idempotent.")
+    for key in (SONG + "0", SONG + "::" + wrong_codec, composite + "::invalid"):
+        require(not library_index.commit_pending_entry(index_path, {**pending, "index_key": key}, original)[0],
+                "An inconsistent journal selected a foreign key.")
+    library_index.save_index(index_path, {SONG: original, composite: original})
+    require(library_index.commit_pending_entry(index_path, pending, original) == (False, str(path)),
+            "An idempotent replay ignored a new duplicate tier.")
+    library_index.save_index(index_path, {SONG: original})
+    before = library_snapshot(root)
+    for name, options in (("aac", {"codec": "aac"}), ("wrong-tier", {"spec": HI_RES}),
+                          ("wrong-title", {"title": "Incorrect"}), ("truncated", {})):
+        staged = make_audio(root, SONG, seconds=2, relative_path=Path(name, "candidate.m4a"), **options)
+        if name == "truncated":
+            with staged.open("r+b") as stream:
+                stream.truncate(staged.stat().st_size // 2)
+        original_hash = sha256(staged)
+        dry = validation.validate_staged_file(staged, quality_data=quality, root=root, import_files=False)
+        require(not dry["passed"] and sha256(staged) == original_hash, "Dry run changed or accepted a defect.")
+        result = validation.validate_staged_file(staged, quality_data=quality, root=root)
+        require(result["status"] == "quarantined" and not result.get("duplicate_cleaned")
+                and library_snapshot(root) == before, "An indexed file masked a defective staged copy.")
+        damaged = scoped(Path(result["quarantine_path"]), root / "quarantine", root=root)
+        if name != "wrong-title":
+            shutil.copy2(damaged, path)
+            bogus = {SONG: {**original, "sha256": sha256(path)}}
+            require(not validation.inspect_existing_library_match(bogus, SONG, tier, root=root)["match"]
+                    and library_index.find_verified_library_entry(bogus, SONG, tier, library_root=root / "library",
+                                                                  digest_fn=sha256) is None,
+                    "A matching container hash bypassed media verification.")
+            shutil.copy2(fixture, path)
+    staged = make_audio(root, SONG, seconds=2)
+    with patch.object(validation, "pcm_sha256", side_effect=validation.ToolUnavailableError("Synthetic timeout")):
+        result = validation.validate_staged_file(staged, quality_data=quality, root=root)
+        with runner(root, session) as pipeline:
+            hit, = pipeline.submit_url(url())["tracks"]
+    require(all(r["status"] == "retryable" and r["reason"] == "tool_unavailable" for r in (hit, result))
+            and staged.is_file() and session.download_calls == [SONG], "Library decode outage lost a retry.")
+    with path.open("ab") as stream:
+        stream.write(b"changed")
+    result = validation.validate_staged_file(staged, quality_data=quality, root=root)
+    require(result["status"] == "needs_review" and result["passed"] and staged.is_file()
+            and "sha256_mismatch" in result["conflict_detail"], "A modified library file was trusted.")
+    path.unlink()
+    staged.unlink()
+    replacement = make_audio(root, SONG, seconds=2, spec=HI_RES)
+    result = validation.validate_staged_file(replacement, root=root, quality_data=write_quality(root, replacement, SONG, HI_RES))
+    require(result["status"] == "imported" and set(read_json(index_path)) == {SONG},
+            "A missing bare tier was left as a phantom second recording.")
+    return {"invalid_copies_quarantined": 4, "legacy_and_duplicate_replay": True, "tampered_library_guard": True}
+
+
+def tag_fixture(session, path, song_id, labels, *, color="navy"):
+    cover = add_rich_tags(session.root / "fixtures", path, **labels, cover_suffix=".jpg", color=color)
+    session.qualities[song_id].update(labels)
+
+    def copy_sidecars(staged):
+        base = session.root / "staging"
+        shutil.copy2(cover, scoped(staged.with_name(cover.name), base, root=session.root))
+        shutil.copy2(path.with_suffix(".lrc"), scoped(staged.with_suffix(".lrc"), base, root=session.root))
+
+    session.extras = copy_sidecars
+    return cover
+
+
+def submit_staged_task(root, session, link):
+    with patch.object(session, "download_status", "retryable"), runner(root, session) as pipeline:
+        task = pipeline.submit_url(link)
+    track, = task["tracks"]
+    require(track["status"] == "retryable" and track["stage"] == "staged_pending_validation"
+            and Path(track["staged_path"]).is_file(), "The fixture did not leave an offline validation checkpoint.")
+    return task
+
+
+def staged_duplicate_pcm_verification_and_tier_coexistence(root):
+    session = FakeSession(root)
+    spec = (48000, 24)
+    relative = Path("CN Album", "Hikari.m4a")
+    labels = {"title": "Hikari", "artist": "CN Artist", "album": "CN Album"}
+    staged_tasks = []
+    for same_path in (False, True):
+        variants = ((440, "maroon", "already_in_library", None),
+                    (523, "green", "needs_review", "destination_exists" if same_path else "pcm_mismatch"))
+        for frequency, color, status, reason in variants:
+            alternate = relative if same_path else Path("JP Album", "光.m4a")
+            source = session.fixture(spec=spec, frequency=frequency, relative_path=alternate)
+            cover = tag_fixture(session, source, SONG, {"title": "光", "artist": "JP Artist", "album": "JP Album"},
+                                color=color)
+            task = submit_staged_task(root, session, f"https://music.apple.com/jp/song/{SONG}")
+            staged_tasks.append((task, status, reason))
+            source.unlink()
+            cover.unlink()
+
+    primary = session.fixture(spec=spec, relative_path=relative)
+    tag_fixture(session, primary, SONG, labels)
+    reference = session.qualities[SONG]
+    with runner(root, session) as pipeline:
+        original, = pipeline.submit_url(url())["tracks"]
+    require(original["status"] == "imported", "Could not seed the first tier.")
+    existing = Path(original["library_path"])
+    before = library_snapshot(root)
+    with runner(root) as pipeline:
+        for task, status, reason in staged_tasks:
+            path = Path(task["tracks"][0]["staged_path"])
+            lyrics, cover = path.with_suffix(".lrc"), path.with_name("cover.jpg")
+            staged_hash = sha256(path)
+            require(staged_hash != original["sha256"] and sha256(cover) != sha256(existing.with_name("cover.jpg")),
+                    "The staged duplicate must have different tags and artwork.")
+            recovered = pipeline.retry_task(task["task_id"])
+            track, = recovered["tracks"]
+            report = read_json(Path(track["validation_report_path"]))
+            require_accepted(report, SONG)
+            require(track["status"] == status and track.get("reason") == reason
+                    and track["existing_library_path"] == str(existing) and "existing_entry" not in report
+                    and library_snapshot(root) == before, "Staged duplicate handling changed the original artifact or index.")
+            if status == "already_in_library":
+                require(track["metadata"] == labels and track["tags"] == original["tags"] and track["assets"] == original["assets"]
+                        and track["source"]["returned_labels"]["title"] == "光" and track["duplicate_verified"]
+                        and track["duplicate_cleaned"] and track["pcm_verified"] and track["pcm_match"]
+                        and track["pcm_sha256"] == track["existing_pcm_sha256"]
+                        and set(track["duplicate_cleanup_files"]) == {str(path), str(lyrics)}
+                        and not path.exists() and not lyrics.exists() and not cover.exists()
+                        and recovered["cover_finalization"] == [{"file": str(cover), "action": "cleaned_after_duplicate"}]
+                        and "Staged duplicate verified (PCM match) and cleaned" in format_task_summary(recovered),
+                        "Matching PCM did not clean only the staged duplicate and its assets.")
+            else:
+                require(sha256(path) == staged_hash and lyrics.is_file() and cover.is_file() and track["retained_in_staging"]
+                        and track["conflict_detail"] == "pcm_mismatch" and track["pcm_match"] is False
+                        and track["pcm_sha256"] != track["existing_pcm_sha256"] and "PCM mismatch" in format_task_summary(recovered)
+                        and "cover_finalization" not in recovered, "PCM conflict lost staged files or the review evidence.")
+
+    session.extras = None
+    session.fixture(spec=HI_RES, relative_path=Path("Hi-Res", relative.name), title=labels["title"])
+    hi_res = session.qualities[SONG]
+    key = f"{SONG}::{hi_res['selected_alac']['codec_id']}"
+    with runner(root, session, index_writer=fail_index) as pipeline:
+        half = pipeline.submit_url(url())
+    track, = half["tracks"]
+    pending = library_index.find_pending_index(root, song_id=SONG)
+    require(track["status"] == "retryable" and track["index_key"] == pending["index_key"] == key
+            and pending["prior_index_entry"] is None and Path(track["library_path"]).is_file()
+            and library_snapshot(root)[1] == before[1], "The interrupted second-tier import targeted the wrong index entry.")
+    concurrent_index = scoped(root / "reports" / "concurrent-index.json", root / "reports", root=root)
+    prepared = validation._pending_entry(pending)
+    library_index.save_index(concurrent_index, {SONG: prepared})
+    require(library_index.commit_pending_entry(concurrent_index, pending, prepared) == (False, prepared["file"])
+            and read_json(concurrent_index) == {SONG: prepared}, "The journal inserted a tier already indexed under another key.")
+    with runner(root) as pipeline:
+        restored = pipeline.retry_task(half["task_id"])
+    high, = restored["tracks"]
+    index = read_json(root / "reports" / "library-index.json")
+    require(high["status"] == "imported" and high["recovered_index"] and not library_index.load_pending_index(root)
+            and set(index) == {SONG, key} and index[SONG] == json.loads(before[1])[SONG]
+            and index[key]["file"] == high["library_path"] and sha256(existing) == original["sha256"]
+            and high["coexisting_library_tiers"][0]["file"] == str(existing)
+            and "Coexisting library tiers" in format_task_summary(restored), "Recovery changed the first tier or lost coexistence.")
+
+    before = library_snapshot(root)
+    calls = len(session.download_calls)
+    with runner(root, session) as pipeline:
+        for quality, index_key in ((reference, SONG), (hi_res, key)):
+            session.qualities[SONG] = quality
+            found, = pipeline.submit_url(url())["tracks"]
+            require(found["status"] == "already_in_library" and found["index_key"] == index_key
+                    and found["library_path"] == index[index_key]["file"], "Dedupe reused the wrong ALAC tier.")
+    require(len(session.download_calls) == calls and library_snapshot(root) == before, "Tier-specific hits redownloaded audio.")
+
+    # A modified file on one tier must not break verified reuse of another intact tier.
+    original_bytes = existing.read_bytes()
+    with existing.open("ab") as stream:
+        stream.write(b"changed-other-tier")
+    try:
+        session.qualities[SONG] = hi_res
+        with runner(root, session) as pipeline:
+            intact_hi_res, = pipeline.submit_url(url())["tracks"]
+        require(intact_hi_res["status"] == "already_in_library" and intact_hi_res["index_key"] == key
+                and intact_hi_res["library_path"] == index[key]["file"] and len(session.download_calls) == calls,
+                "A modified unrelated tier broke verified reuse of an intact coexisting tier.")
+    finally:
+        existing.write_bytes(original_bytes)
+
+    distinct_id, collision_id = "910000002", "910000003"
+    session.fixture(distinct_id, title=labels["title"])
+    primary.unlink()
+    session.fixture(collision_id, relative_path=relative, title=labels["title"])
+    with runner(root, session) as pipeline:
+        distinct, = pipeline.submit_url(url(distinct_id))["tracks"]
+        before = library_snapshot(root)
+        conflict, = pipeline.submit_url(url(collision_id))["tracks"]
+    require(distinct["status"] == "imported" and distinct["metadata"]["title"] == labels["title"]
+            and conflict["status"] == "needs_review" and conflict["reason"] == "destination_exists"
+            and conflict["conflict_detail"] == "different_song_path_conflict"
+            and conflict["existing_library_path"] == str(existing) and conflict["retained_in_staging"]
+            and library_snapshot(root) == before, "A same-title track collided by title or overwrote another song.")
+    return {"pcm_matches_cleaned": 2, "pcm_conflicts_retained": 2, "tier_keys": [SONG, key],
+            "second_tier_recovered": True, "same_title_distinct_id": True}
+
+
+def album_shared_cover_finalization_and_partial_9_of_10(root):
+    album_link = f"https://music.apple.com/cn/album/{ALBUM}"
+
+    def album(name, track_count, *, truncated=False):
+        folder = scoped(root / name, root, root=root)
+        folder.mkdir()
+        session = FakeSession(folder)
+        session.target_tracks = []
+        for number in range(1, track_count + 1):
+            song_id = str(910000000 + number)
+            title = f"Album Track {number}"
+            session.fixture(song_id, seconds=1, relative_path=Path("Shared Album", f"{number}.m4a"), title=title,
+                            truncated=truncated and number == 1)
+            session.target_tracks.append(TrackSpec(song_id, "cn", title=title, artist="Album Artist",
+                                                   album="Shared Album", disc_number=1, track_number=number))
+
+        def cover(path):
+            scoped(path.with_name("cover.jpg"), folder / "staging", root=folder).write_bytes(b"shared album cover")
+
+        session.extras = cover
+        return folder, session
+
+    mixed_root, session = album("mixed", 3, truncated=True)
+    first_id, second_id, third_id = (track.song_id for track in session.target_tracks)
+    second_reference = session.qualities[second_id]
+    session.qualities[second_id] = validation.QualityReferenceError("Synthetic HTTP 503", reason="quality_lookup_failed")
+    with runner(mixed_root, session) as pipeline:
+        task = pipeline.submit_url(album_link)
+        bad, _, good = task["tracks"]
+        outcomes = [(track["status"], track.get("reason"), track.get("error_type")) for track in task["tracks"]]
+        require([track["status"] for track in task["tracks"]] == ["quarantined", "retryable", "imported"],
+                f"Unexpected mixed album outcomes: {outcomes}")
+        staging = mixed_root / "staging" / ".tasks" / task["task_id"]
+        cover = Path(good["staged_path"]).with_name("cover.jpg")
+        library_cover = Path(good["library_path"]).with_name("cover.jpg")
+        require(cover.is_file() and sha256(cover) == sha256(library_cover) and "cover_finalization" not in task
+                and not Path(bad["quarantine_path"]).with_name("cover.jpg").exists(),
+                "Mixed outcomes lost a shared cover or finalized it before retry.")
+        original_cover = sha256(library_cover)
+        spare = scoped(staging / "Empty Disc" / "Empty Tracks", staging, root=mixed_root)
+        spare.mkdir(parents=True)
+
+        def different_cover(path):
+            scoped(path.with_name("cover.jpg"), staging, root=mixed_root).write_bytes(b"later cover")
+
+        session.qualities[second_id] = second_reference
+        session.extras = different_cover
+        finished = pipeline.retry_task(task["task_id"])
+    require([track["status"] for track in finished["tracks"]] == ["quarantined", "imported", "imported"]
+            and session.download_calls == [first_id, third_id, second_id] and finished["stage"] == "complete"
+            and finished["cover_finalization"] == [{"file": str(cover), "action": "archived_to_library"}]
+            and not staging.exists() and sha256(library_cover) == original_cover,
+            "Finalizing a mixed album left staging behind or overwrote the library cover.")
+
+    for retryable, status, reason in ((False, "no_alac", "no_alac_source"),
+                                       (True, "retryable", "quality_lookup_failed")):
+        album_root, session = album(status, 10)
+        ids = [track.song_id for track in session.target_tracks]
+        missing_id = ids[-1]
+        reference = session.qualities[missing_id]
+        if retryable:
+            session.qualities[missing_id] = validation.QualityReferenceError(
+                "Synthetic HTTP 503", reason=reason, lookup_details={"lookup_stage": "link_catalog",
+                                                                    "checked_regions": {"cn": 503}})
+        else:
+            session.qualities[missing_id] = {**reference, "selected_alac": None, "selected_media_duration_seconds": None,
+                                             "selected_not_dominated_by_another_alac": False,
+                                             "qualities": [{"codec": "aac", "codec_id": "audio-stereo-256", "channels": "2"}]}
+        with runner(album_root, session) as pipeline:
+            task = pipeline.submit_url(album_link)
+            summary = format_task_summary(task)
+            missing, = task["missing_tracks"]
+            heading = "Retryable tracks:" if retryable else "Missing tracks (not retryable):"
+            missing_line = summary.splitlines()[summary.splitlines().index(heading) + 1]
+            counts = task["summary"]
+            require(task["status"] == "partial" and task["stage"] == ("tracks_pending" if retryable else "complete")
+                    and counts["total"] == counts["audio_total"] == 10 and counts["completed"] == counts["imported"] == 9
+                    and counts["missing"] == 1 and counts["retryable"] == int(retryable)
+                    and ("retry_hint" in task) == retryable and session.download_calls == ids[:-1]
+                    and missing["song_id"] == missing_id and missing["status"] == status and missing["reason"] == reason
+                    and missing["retryable"] is retryable and missing["disc_number"] == 1 and missing["track_number"] == 10
+                    and "Completed 9/10 audio tracks" in summary and all(value in missing_line for value in
+                        (f"[{status}]", "Disc 1", "Track 10", missing["artist"], missing["title"], missing_id, reason)),
+                    "The album did not report its missing tenth track and retryability.")
+            staged_cover = Path(task["tracks"][0]["staged_path"]).with_name("cover.jpg")
+            staging = album_root / "staging" / ".tasks" / task["task_id"]
+            library_cover = Path(task["tracks"][0]["library_path"]).with_name("cover.jpg")
+            archived = [{"file": str(staged_cover), "action": "archived_to_library"}]
+            require(library_cover.is_file() and staged_cover.exists() == retryable
+                    and ("cover_finalization" in task) != retryable, "The cover did not follow album completion.")
+            if not retryable:
+                require(task["cover_finalization"] == archived and not staging.exists() and "Retryable tracks:" not in summary,
+                        "The AAC-only track prevented cover finalization or suggested a retry.")
+                continue
+            require(missing["lookup_stage"] == "link_catalog" and "Lookup stage link_catalog" in missing_line
+                    and "Missing tracks (not retryable):" not in summary and "Retry this task" in summary,
+                    "The temporary lookup failure omitted its stage or retry command.")
+            before, _ = library_snapshot(album_root)
+            session.qualities[missing_id] = reference
+            finished = pipeline.retry_task(task["task_id"])
+        files, _ = library_snapshot(album_root)
+        require(finished["status"] == "imported" and finished["stage"] == "complete"
+                and finished["summary"]["completed"] == finished["summary"]["audio_total"] == 10
+                and not finished["summary"]["retryable"] and finished["missing_tracks"] == []
+                and "retry_hint" not in finished and session.quality_calls == [*ids, missing_id]
+                and session.download_calls == ids and len(session.resolve_calls) == 1
+                and finished["cover_finalization"] == archived and not staging.exists()
+                and all(files[path] == digest for path, digest in before.items()),
+                "Selective retry touched completed tracks or failed to finalize the album.")
+    return {"mixed_album_cover_finalized_after_retry": True, "aac_only_completed": "9/10",
+            "lookup_failure_completed": "9/10", "completed_after_selective_retry": "10/10"}
+
+
+def late_album_artwork_and_cleanup_guards(root):
+    session = FakeSession(root)
+    second = "910000002"
+    for song_id in (SONG, second):
+        session.fixture(song_id, seconds=1, relative_path=Path("Album", song_id + ".m4a"), truncated=song_id == second)
+        session.qualities[song_id]["has_artwork"] = True
+    session.target_tracks = [TrackSpec(song_id, "cn") for song_id in (SONG, second)]
+
+    def leave_second_staged(path):
+        if path.stem == second:
+            session.download_status = "retryable"
+
+    session.extras = leave_second_staged
+    opened = []
+    with runner(root, session, folder_opener=lambda files, **kw: opened.extend(files)) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/cn/album/{ALBUM}", open_folder=True)
+        first, pending = task["tracks"]
+        pipeline.open_task(task["task_id"])
+    require(task["status"] == "partial" and opened == [Path(first["library_path"])] * 2
+            and pending["status"] == "retryable" and any("Cover missing" in w for w in first["tag_warnings"]),
+            "Partial album did not open only completed audio or note missing artwork.")
+    folder = scoped(Path(pending["staged_path"]), root / "staging", root=root).parent
+    covers = [scoped(folder / name, folder, root=root) for name in ("cover.jpg", "cover.png")]
+    for cover in covers:
+        cover.write_bytes(cover.name.encode())
+    # The last track is quarantined, so only task finalization can archive late artwork.
+    other = scoped(folder / "untracked.M4A", folder, root=root)
+    other.touch()
+    run_script(root, "validate_audio.py", "--import", pending["staged_path"], expected_code=1)
+    task = load_task_record(root, task["task_id"])
+    require(task["tracks"][1]["status"] == "quarantined" and task["stage"] == "complete"
+            and all(p.is_file() for p in covers) and not task.get("cover_finalization"),
+            "A standalone retry lost track ownership or finalized over remaining audio.")
+    other.unlink()
+    with runner(root) as pipeline:
+        review = deepcopy(task)
+        review["tracks"][1]["status"] = "needs_review"
+        pipeline._finalize_task_covers(review)
+        require(all(p.is_file() for p in covers), "Review without staged audio lost artwork.")
+        journal = {"staged_path": pending["staged_path"], "destination": first["library_path"]}
+        library_index.record_pending_index(root, journal)
+        pipeline._finalize_task_covers(task)
+        require(all(p.is_file() for p in covers) and not task.get("cover_finalization_error"),
+                "Pending index did not block cover cleanup.")
+        library_index.clear_pending_index(root, first["library_path"])
+        pipeline.index_writer = fail_index
+        interrupted = pipeline.retry_task(task["task_id"])
+        require(interrupted.get("cover_finalization_error") and all(p.is_file() for p in covers)
+                and "Cover finalization incomplete" in format_task_summary(interrupted),
+                "A failed late index refresh silently discarded staged artwork.")
+        pipeline.index_writer = None
+        finished = pipeline.retry_task(task["task_id"])
+    updated = finished["tracks"][0]
+    entry = read_json(root / "reports" / "library-index.json")[SONG]
+    require(len(finished["cover_finalization"]) == 2 and not any(p.exists() for p in covers)
+            and updated["assets_refreshed_after_import"] and updated["assets"] == entry["assets"]
+            and len(updated["assets"]["cover"]["sidecars"]) == 2 and updated["tag_warnings"] == entry["tag_warnings"]
+            and not any("Cover missing" in w for w in updated["tag_warnings"])
+            and not finished.get("cover_finalization_error"), "A late cover left stale receipts or index warnings.")
+    return {"late_covers": 2, "standalone_recovery": True, "partial_open": True}
+
+
+def cross_region_three_case_regression(root):
+    song_id, unavailable_id = "1444573374", "910000009"
+    session = FakeSession(root)
+    references, staged = {}, {}
+    languages = {"cn": "zh-Hans-CN", "jp": "ja", "us": "en-US"}
+    labels = {"cn": {"title": "Hikari (Remastered 2018)", "artist": "Hikaru Utada", "album": "First Love - EP"},
+              "jp": {"title": "光 (Remastered 2018)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"},
+              "us": {"title": "Hikari (Remastered 2018)", "artist": "Utada", "album": "First Love (US)"}}
+
+    def link(region):
+        return f"https://music.apple.com/{region}/song/{song_id}"
+
+    for region, color in (("jp", "maroon"), ("us", "green"), ("cn", "navy")):
+        source = session.fixture(song_id, spec=HI_RES, relative_path=Path(region.upper(), labels[region]["title"] + ".m4a"))
+        tag_fixture(session, source, song_id, labels[region], color=color)
+        references[region] = session.qualities[song_id]
+        references[region].update(build_source_info(
+            link_region=region, account_regions=["cn"], availability_region="cn", requested_language=languages["cn"],
+            response_content_language=languages[region], returned_labels=labels[region], lookup_stage="manifest",
+            lookup_checks={region: 200, "cn": 200}))
+        if region != "cn":
+            staged[region] = submit_staged_task(root, session, link(region))
+
+    opened = []
+
+    def open_in_explorer(files, *, root):
+        return open_destination_folders(files, root=root, runner=lambda command, **_: opened.append(command))
+
+    with runner(root, session, folder_opener=open_in_explorer) as pipeline:
+        original, = pipeline.submit_url(link("cn"))["tracks"]
+        require(original["status"] == "imported" and original["index_key"] == song_id
+                and original["codec_id"] == "audio-alac-stereo-96000-24", "The CN fixture did not import at the expected tier.")
+        before = library_snapshot(root)
+        calls = len(session.download_calls)
+        jp_receipt = None
+        for region in ("jp", "us"):
+            session.qualities[song_id] = references[region]
+            receipt = pipeline.submit_url(link(region), open_folder=True)
+            track, = receipt["tracks"]
+            require(receipt["status"] == "already_in_library" and track["library_path"] == original["library_path"]
+                    and track["source"]["availability_region"] == "cn" and track["source"]["returned_language"] == languages[region]
+                    and track["source"]["returned_labels"] == labels[region] and track["metadata"] == labels["cn"]
+                    and opened[-1].endswith(f' /select,"{original["library_path"]}"')
+                    and len(session.download_calls) == calls and library_snapshot(root) == before,
+                    "A cross-region submission did not open the existing CN file without a download.")
+            path = task_record_path(root, receipt["task_id"])
+            if region == "jp":
+                jp_receipt = path, path.read_bytes()
+            else:
+                require(path != jp_receipt[0] and jp_receipt[0].read_bytes() == jp_receipt[1],
+                        "The US hit replaced the JP receipt.")
+    require(len(opened) == 2, "Each cross-region hit should open the CN file once.")
+
+    jp_receipt = None
+    opened.clear()
+    with runner(root, folder_opener=open_in_explorer) as pipeline:
+        for region in ("jp", "us"):
+            task = staged[region]
+            path = Path(task["tracks"][0]["staged_path"])
+            cover, lyrics = path.with_name("cover.jpg"), path.with_suffix(".lrc")
+            require(sha256(path) != original["sha256"] and cover.is_file() and lyrics.is_file(),
+                    "The cross-region duplicate needs a distinct container and staged assets.")
+            receipt = pipeline.retry_task(task["task_id"], open_folder=True)
+            track, = receipt["tracks"]
+            report = read_json(Path(track["validation_report_path"]))
+            require(len(opened) == 1 and opened.pop().endswith(f' /select,"{original["library_path"]}"')
+                    and pipeline.open_task(task["task_id"]) == [original["library_path"]] and len(opened) == 1,
+                    "Staged reuse did not open the original library file.")
+            opened.clear()
+            for item in (track, report):
+                require("existing_entry" not in item and item["metadata"] == labels["cn"]
+                        and item["source"]["returned_labels"] == item["returned_labels"] == labels[region]
+                        and item["catalog_region"] == item["link_region"] == region and item["availability_region"] == "cn"
+                        and item["existing_source"] == original["source"] and item["tags"] == original["tags"]
+                        and item["assets"] == original["assets"] and item["existing_edition"]
+                        and item["existing_library_path"] == item["library_path"] == original["library_path"],
+                        "Duplicate receipt mixed the incoming source with the archived file.")
+            require(receipt["status"] == "already_in_library" and track["duplicate_cleaned"] and track["pcm_match"]
+                    and track["pcm_sha256"] == track["existing_pcm_sha256"]
+                    and track["source"]["returned_labels"] == labels[region]
+                    and track["existing_source"]["catalog_region"] == "cn" and track["library_path"] == original["library_path"]
+                    and not any(item.exists() for item in (path, cover, lyrics)) and library_snapshot(root) == before
+                    and receipt["cover_finalization"] == [{"file": str(cover), "action": "cleaned_after_duplicate"}],
+                    "A staged cross-region duplicate changed the CN file or left shared assets behind.")
+            path = task_record_path(root, receipt["task_id"])
+            if region == "jp":
+                jp_receipt = path, path.read_bytes()
+            else:
+                require(path != jp_receipt[0] and jp_receipt[0].read_bytes() == jp_receipt[1],
+                        "Finishing the staged US duplicate rewrote the staged JP receipt.")
+
+    preview = {"title": "赤黑断龙", "artist": "Fixture Artist", "album": "Fixture Album",
+               "artwork_url": "https://cdn.invalid/private-preview"}
+    with runner(root, session) as pipeline:
+        for checks, stage, reason, status in (
+                ({"us": 200, "cn": 404}, "account_catalog", "unavailable_in_account_region", "not_found"),
+                ({"us": 404}, "link_catalog", "not_found_in_link_catalog", "not_found"),
+                ({"us": "empty"}, "link_catalog", "not_found_in_link_catalog", "not_found"),
+                *[({"us": 200, "cn": code}, "account_catalog", "quality_lookup_failed", "retryable")
+                  for code in (429, 503, "timeout")]):
+            has_preview = checks["us"] == 200
+            source = build_source_info(link_region="us", account_regions=["cn"], requested_language=languages["cn"],
+                                       response_content_language="en-US", returned_labels=preview if has_preview else None,
+                                       catalog_returned=has_preview, lookup_stage=stage, lookup_checks=checks)
+            details = {"checked_regions": checks, "lookup_stage": stage, "source": source}
+            if has_preview:
+                details["catalog_preview"] = {**preview, **source}
+            exception = TrackNotFoundError if status == "not_found" else validation.QualityReferenceError
+            session.qualities[unavailable_id] = exception("Synthetic lookup failure", reason=reason, lookup_details=details)
+            task = pipeline.submit_url(f"https://music.apple.com/us/song/{unavailable_id}")
+            track, = task["tracks"]
+            require(track["status"] == status and track["reason"] == reason and track["lookup_stage"] == stage
+                    and track["lookup_checks"] == checks and ("retry_hint" in task) == (status == "retryable")
+                    and ("catalog_preview" in track) == has_preview and len(session.download_calls) == calls
+                    and all(secret not in format_task_summary(task) + json.dumps(task) for secret in ("https://", "private-preview")),
+                    "The US lookup conflated absence and temporary failure or lost its safe evidence.")
+            if has_preview:
+                require(track["catalog_preview"]["title"] == preview["title"]
+                        and track["catalog_preview"]["returned_language"] == "en-US",
+                        "The failed account check omitted the available US catalog preview.")
+    require(library_snapshot(root) == before, "The cross-region regression changed the seeded library.")
+    return {"predownload_library_hits": 2, "staged_pcm_duplicates_cleaned": 2, "unavailable_lookup_outcomes": 6,
+            "independent_receipts": True}
+
+
 def backend_ownership_and_run_lock(root):
     import launch
 
@@ -1069,23 +1654,33 @@ class Fixture {
 """, encoding="utf-8")
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
     run(root, [str(compiler), "/nologo", "/out:" + str(tools / "fixture.exe"), str(source)])
-    for name in ("ffprobe.exe", "ffmpeg.exe"):
-        shutil.copy2(tools / "fixture.exe", tools / name)
+    fixture = scoped(tools / "fixture.exe", tools, root=root)
     cases = [(0xC0000135, "Invalid data found"), (0xC0000005, ""), (0xC0000142, "loader"),
              (1, ""), (1, "Permission denied"), (1, "No such file or directory"), (1, "Sharing violation")]
     for tool in ("ffprobe.exe", "ffmpeg.exe"):
-        for code, diagnostic in cases:
-            marker = tools / "started"
-            marker.unlink(missing_ok=True)
+        # Windows may still hold an image mapping after process exit.
+        directory = scoped(tools / Path(tool).stem, tools, root=root)
+        directory.mkdir()
+        for name in ("ffprobe.exe", "ffmpeg.exe"):
+            shutil.copy2(FFMPEG_BIN / name if name == "ffprobe.exe" and tool == "ffmpeg.exe" else fixture,
+                         scoped(directory / name, tools, root=root))
+        for number, (code, diagnostic) in enumerate(cases):
+            marker = scoped(directory / f"started-{number}", directory, root=root)
             with patch.dict(os.environ, TEST_AUDIO=str(path), TEST_MARKER=str(marker),
                             TEST_EXIT=str(code), TEST_DIAGNOSTIC=diagnostic):
-                record = validation.validate_staged_file(path, root=root, ffmpeg_bin=tools, quality_data=quality)
+                record = validation.validate_staged_file(path, root=root, ffmpeg_bin=directory, quality_data=quality)
             require(marker.is_file() and record["status"] == "retryable" and record["reason"] == "tool_unavailable"
                     and f"exit {code}" in record["error_message"] and sha256(path) == original
                     and not (root / "quarantine").exists(),
                     f"{tool} failure {code}, started={marker.is_file()}, {record.get('reason')}, {record.get('error_message')}")
-        if tool == "ffprobe.exe":
-            shutil.copy2(FFMPEG_BIN / tool, tools / tool)
+    import playback_check
+    entry = seed_legacy_index(root)
+    with (patch.object(playback_check, "ROOT", root),
+          patch.object(validation.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffplay", 20)) as play):
+        result = playback_check.check_entry(STANDARD_ID, entry)
+        require(result.get("reason") == "tool_unavailable" and result["status"] == "retryable"
+                and play.call_args.args[0][1:3] == ["-protocol_whitelist", "file,pipe"],
+                "Playback timeout did not retain a retryable tool diagnosis.")
     require(validation.validate_staged_file(path, root=root)["imported"], "Media tool recovery failed")
     return {"started_children": 2 * len(cases), "restored": True}
 
@@ -1238,6 +1833,15 @@ def redirected_unicode_cli(root):
 def privacy_retry_and_cli(root):
     from pipeline_source import reference_url, submission_reference
     from music_qa import report_fields
+    from task_store import missing_tracks
+
+    pending = missing_tracks([{"song_id": SONG, "title": "https://music.apple.com/jp/private",
+                               "artist": "sig=private", "status": "retryable", "reason": "Bearer private"}])
+    require("private" not in json.dumps(pending) and pending[0]["retryable"], "Missing-track summary leaked private data.")
+    scratch = root / "reports" / "privacy-index.json"
+    library_index.save_index(scratch, {SONG: {"source": {"accessToken": "private", "media-user-token": "private",
+                                                         "client_secret": "private", "title": "sig=private"}}})
+    require("private" not in scratch.read_text(encoding="utf-8"), "Unsafe nested fields survived index serialization.")
 
     controller = FakeBackend(running=True, regions=[])
     session = FakeSession(root)
@@ -1358,7 +1962,10 @@ CASES = (single_track_full_flow_and_open_folder, task_b_does_not_scan_leftover_t
          missing_tool_retains_and_retries, corrupt_and_aac_files_quarantined,
          half_import_index_failure_and_offline_retry, sidecar_failure_reports_location_and_retries,
          interrupted_sidecar_index_acknowledgement, sidecar_refresh_and_legacy_recovery, privacy_retry_and_cli, summary_statuses,
-         album_mixed_outcomes_and_selective_retry, backend_ownership_and_run_lock, legacy_playback_still_works,
+         album_mixed_outcomes_and_selective_retry, dedupe_missing_file_reacquires_and_aac_never_hits_library,
+         adversarial_index_and_staging, staged_duplicate_pcm_verification_and_tier_coexistence,
+         album_shared_cover_finalization_and_partial_9_of_10, late_album_artwork_and_cleanup_guards,
+         cross_region_three_case_regression, backend_ownership_and_run_lock, legacy_playback_still_works,
          launch_cli_smoke, resolve_and_not_found_outcomes, pending_recovery_rejects_changed_audio,
          interrupted_rename_recovers_offline, atomic_index_write_keeps_old_bytes,
          upstream_catalog_errors_are_classified, media_timeout_retains_staged_file, redirect_and_folder_boundaries,
@@ -1386,6 +1993,8 @@ def main(args):
                 report["cases"][case.__name__] = {"passed": False, "error": f"{type(error).__name__}: {error}"}
         require_backend_stopped(work_dir)
         require("music_runtime" not in sys.modules and "src.api" not in sys.modules, "An offline run loaded upstream.")
+        require(not any(name == "src" or name.startswith("src.") for name in sys.modules),
+                "An orchestration test loaded an upstream module.")
         adapter = Path(__file__).with_name("verify_stage1_adapter.py").resolve()
         result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(adapter)],
                                 capture_output=True, encoding="utf-8", timeout=180)

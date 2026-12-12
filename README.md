@@ -29,7 +29,7 @@ AMdownload focuses on two specific pain points on Windows:
 
 **AMdownload is a good fit if you:**
 - Use **Windows (x64)** and want **true Apple Music ALAC lossless** without installing Docker Desktop, configuring WSL2, or manually building a `wrapper` container.
-- Care about **actual specs and library integrity**: you want verified ALAC specs without silent downgrades, full-track decode verification, and no overwriting of existing files in your main library. A single per-track result showing region and edition is planned for the first trial.
+- Care about **actual specs and library integrity**: you want verified ALAC specs without silent downgrades, full-track decode verification, and no overwriting of existing files in your main library. Each track result reports measured ALAC specs, edition cues, catalog/account region provenance, and deduplication or partial-album status.
 
 **Consider another tool instead if you:**
 - Primarily want **AAC, Dolby Atmos, or Music Videos**, need **macOS / Linux / Docker** support, or want a mature all-in-one graphical desktop client today. Community tools such as [gamdl](https://github.com/glomatico/gamdl), [wenfeng110402/AppleMusic-Downloader](https://github.com/wenfeng110402/AppleMusic-Downloader), and [Casper-Feehily/AppleMusic-Downloader-enhanced](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced) (which also supports ALAC via a self-hosted `wrapper-v2` Docker container) are better suited for those workflows.
@@ -54,11 +54,14 @@ AMdownload focuses on two specific pain points on Windows:
 flowchart LR
     A[Setup-AMdownload.ps1<br/>Fetch & verify pinned builds] --> B[Login-AMdownload.cmd<br/>Local QEMU login & 2FA]
     B --> C[Start-AMdownload.cmd<br/>Single-entry pipeline]
-    C -->|Strict ALAC to per-task staging| D[Source QA + ffprobe + full decode]
+    C --> Q[Source QA + library lookup]
+    Q -->|Verified song ID and ALAC tier| I
+    Q -->|Strict ALAC to per-task staging| D[ffprobe + full decode]
+    D -->|Verified PCM duplicate| I
     D -->|All checks passed| E[(library/ + library-index.json<br/>+ reports/tasks/&lt;task_id&gt;.json)]
     D -->|Tool / lookup / index error| F[(Retained for retry<br/>--retry &lt;task_id&gt;)]
     D -->|Audio defect| G[(quarantine/)]
-    D -->|Path or index conflict| H[needs_review<br/>library untouched]
+    D -->|Path, PCM or index conflict| H[needs_review<br/>no overwrite]
     E --> I[Open destination folder<br/>or Play-Library.cmd]
 ```
 
@@ -67,7 +70,7 @@ flowchart LR
 ## Current Scope & Limitations
 
 - **OS**: Windows 10 / 11 (x64).
-- **Region**: Currently targets active **Apple Music Mainland China (`cn`)** subscriptions.
+- **Region**: Runtime lookups use the signed-in account's reported regions and support cross-region share links (offline-verified); live testing currently targets active **Apple Music Mainland China (`cn`)** subscriptions, with non-CN account login, restart recovery, and import still pending live verification.
 - **Audio Format**: Strictly downloads highest available **ALAC** (up to 24-bit / 192 kHz, no lossy fallback or automatic repair), alongside embedded metadata, `.lrc` lyrics (with translations/pronunciations), and high-resolution JPG cover art.
 - **Interface**: Single-entry CLI and interactive launcher (`Start-AMdownload.cmd`) chaining source QA, strict ALAC download, full-track decode verification, library import, resumable retry, and optional Explorer folder opening. The upstream TUI (`launch.py tui` / `Start-AMdownload.ps1 -Tui`), standalone `Validate-And-Import.cmd`, and `Play-Library.cmd` remain available for diagnostics and legacy staging. Existing library files are never overwritten.
 
@@ -126,11 +129,14 @@ Setup then renders `config.toml` from the template, patches the local guest init
 1. **Sign In**: Double-click `Login-AMdownload.cmd` and complete Apple ID + 6-digit 2FA authentication in the local terminal window.
 2. **Download, Verify & Import (Single Entry)**: Double-click `Start-AMdownload.cmd` (or pass a share URL directly on the command line):
    - Paste an Apple Music song, album, or playlist share link. AMdownload queries source specs, downloads strict ALAC into an isolated per-task staging directory (`staging/.tasks/<task_id>/`), runs `ffprobe` + full `ffmpeg` decode verification, imports passed tracks into `library/`, updates `reports/library-index.json`, and saves an independent task record at `reports/tasks/<task_id>.json`.
-   - New submissions never scan or touch leftover staged files from earlier tasks.
+   - Each submission processes only its own audio. The summary may count other staged files.
+   - A verified match on song ID and measured ALAC tier skips the download. Missing files can be downloaded again. The first tier uses the song ID as its index key. Additional tiers use `<song_id>::<codec_id>` and need distinct paths. A staged copy must pass validation and match the library file's decoded PCM SHA-256 before cleanup removes its lyrics and audio. PCM and path conflicts keep the staged file for review.
+   - A partial album receipt shows counts such as `Completed 9/10 audio tracks`. Retry processes only the tracks listed as retryable. An AAC-only track remains listed as missing.
+   - Shared covers wait until retries finish. A folder with remaining audio, a pending import or a track under review keeps its covers. Otherwise, AMdownload archives missing covers alongside imported tracks without replacing existing artwork. A folder with cleaned duplicates and no imports can discard its staged covers. A folder with only quarantined tracks keeps them in staging.
    - A track result shows the artist, title, album, edition cues and order when available. The audio specification is marked `source` before measurement and `measured` after probing or verifying an indexed file. File tags, embedded and sidecar artwork and lyrics, and advisory warnings accompany validated imports. A library hit shows the incoming catalog labels and the existing file's own labels, order and assets without changing the file or index.
    - Results distinguish the link storefront, signed-in regions, queried catalog and verified availability. These regions provide no evidence of recording master origin. Language evidence is marked as a response header, an inferred catalog default or unknown. A request for `ja-JP` with only `ja` listed does not establish fallback. Failed track lookups retain the failed stage, region checks and any catalog preview already received.
    - Task records retain identifiers for retry and omit share and media URLs. Pass `--language ja` with a new link to override the configured language. Retries keep the original request. If a refreshed reference changes the staged track's title or tier, validation pauses for the original reference.
-   - Enter `o` / `open` (or pass `--open-folder`) to reveal the imported file or folder in Windows Explorer.
+   - Enter `o` / `open` or pass `--open-folder` to reveal imported or reused files in Windows Explorer, including completed tracks from partial albums.
    - If FFmpeg/ffprobe is missing/crashes, catalog lookup fails transiently, or writing the index/sidecar fails after move, AMdownload retains the file with an actionable retry command (`retry` in interactive mode or `Start-AMdownload.cmd --retry <task_id>`). Actual corrupt or non-ALAC files are moved to `quarantine/`.
    - Type `exit` when finished so a backend started by this window shuts down cleanly (an already-running backend is left running).
 3. **Play Locally or Troubleshoot**: Open the imported folder directly in your preferred audio player, or double-click `Play-Library.cmd` to test offline playback via `ffplay`. `Validate-And-Import.cmd` remains available for standalone staging recovery, and `scripts/Start-AMdownload.ps1 -Tui` (or `-Legacy`) opens the pinned upstream diagnostic UI with redacted logs.
@@ -159,11 +165,13 @@ Run the account-free offline regression suites from the repository root with the
 .\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
 ```
 
-- `scripts/verify_synthetic_library.py` checks standalone ALAC validation, muted offline playback, quarantine, overwrite conflict retention, missing-tool/missing-QA retryability, half-import index recovery, sidecar failure reporting, and Stage 0 flat index compatibility in an isolated D-drive directory under `tmp/`.
-- `scripts/verify_stage1_pipeline.py` exercises the single-entry orchestrator end-to-end offline (per-task isolation, independent records, selective album retry, abnormal media-tool exit handling, stale replay conflict guard, cross-process workspace locks, backend ownership guards, UTF-8 CLI output, Explorer targeting, and the pinned adapter subprocess).
-- `scripts/verify_stage1_adapter.py` tests the real pinned upstream adapter with mocked HTTP transports (session/decryptor lifecycle, root vs continuation-page 404 classification, selection limits, album metadata/sidecar errors, diagnostic UI log redaction, and MV write isolation).
+- `scripts/verify_synthetic_library.py` (20 cases) checks strict standalone validation, PCM duplicate cleanup, tier coexistence and muted playback, quarantine and overwrite protection, interrupted import recovery, and the five-key Stage 0 index in an isolated D-drive directory under `tmp/`.
+- `scripts/verify_stage1_pipeline.py` (44 top-level cases, including the adapter subprocess) checks isolated receipts, verified library reuse and reacquisition, PCM conflicts, second-tier recovery, shared-cover finalization, 9/10 completion and selective retry, Explorer targets, and path/redaction boundaries.
+- `scripts/verify_stage1_adapter.py` (10 cases) uses mocked HTTP with the real pinned upstream adapter. It checks catalog and session handling, the rejection of staged AAC and wrong-tier ALAC as existing downloads, sibling staged-path protection, album sidecar failures, cross-region lookups, and diagnostic UI redaction and file scope.
 
-The offline suites also cover MP4 tags, read-only legacy index hits, mocked non-CN sessions and cross-region evidence. With the bundled Python, standalone QA accepts `scripts/music_qa.py --storefront JP --language ja <song_id>`. Without an override it uses the first signed-in region and prefers the configured language. For legacy staged files, `validate_audio.py` accepts these options with `--fetch-quality`. Task-owned files use their saved task settings. Standalone imports retain the five-key Stage 0 index format and all 14 strict checks.
+The offline cross-region regression uses synthetic 96 kHz/24-bit ALAC and mocked catalog responses. JP《光》 and US《Hikari》 reuse one CN file with independent receipts, both before download and after staged PCM comparison. US《赤黑断龙》 covers a missing US catalog entry, CN unavailability, rate limiting, service failure and timeout. Live CN and non-CN account verification remains pending.
+
+With the bundled Python, standalone QA accepts `scripts/music_qa.py --storefront JP --language ja <song_id>`. Without an override it uses the first signed-in region and prefers the configured language. For legacy staged files, `validate_audio.py` accepts these options with `--fetch-quality`. Task-owned files use their saved task settings. Standalone imports retain the five-key Stage 0 index entries and all 14 strict checks.
 
 `scripts/smoke_check.py` records backend readiness and acceleration and verifies the downloader's account status for both signed-in and unauthenticated sessions. `scripts/check_quarantine.py` can verify invalid-container quarantine in a fresh project root.
 
@@ -226,10 +234,11 @@ See [SECURITY.md](SECURITY.md) for the full security model. In short:
 
 AMdownload is intentionally focused on **strict ALAC archival on Windows** rather than trying to become an all-in-one multi-format downloader or built-in music player. Near-term work focuses on completing a clean, single-submission archival loop ready for first-round real-world trials:
 
-- [ ] **Verify a fallback for `wrapper-lite`** before the pinned artifact expires on 2027-02-05. Keep the verified cache available in the meantime. Complete account-free setup and self-checks in a clean Windows location, and test the archival workflow with synthetic audio in an empty library.
+- [ ] **Verify a fallback for `wrapper-lite`** before the pinned artifact expires on 2027-02-05 (keep the verified local cache available in the meantime).
 - [x] **Single-Entry Pipeline & Fault Tolerance (Offline Verified)**: Combined source QA, strict ALAC download, full-track decode verification, library import, independent per-task records, resumable retry (missing tools, lookup failures, interrupted index/sidecar updates), cross-session locking, and Explorer folder opening into `Start-AMdownload.cmd`, while retaining `Play-Library.cmd` and the redacted diagnostic TUI. Live-account end-to-end verification is scheduled together with the rest of Stage 1.
 - [x] **Metadata and Cross-Region Provenance (Offline Verified)**: Track results and pipeline index entries include editions, order, file tags, assets, and region/language evidence. Login and lookup use the account's reported regions.
-- [ ] **Deduplication, Album Finalization & Live Verification**: Complete same-ID/tier deduplication, PCM duplicate verification, tier coexistence, and shared album cover handling. The live CN-account cross-region regression and non-CN account login, restart, and import remain pending.
+- [x] **Deduplication, Album Finalization & Cross-Region Regression (Offline Verified)**: Covers same-ID/tier library reuse, staged AAC/wrong-tier rejection, PCM duplicate verification and cleanup, tier coexistence, deferred shared artwork finalization, partial album completion (9/10 missing-track vs. retryable reporting), and offline cross-region three-case regression.
+- [ ] **Live Account Verification**: Complete live CN-account cross-region three-case regression and non-CN account login, restart recovery, and import verification.
 - [ ] **Streamlined First-Run Onboarding**: Polish the end-to-end path from GitHub clone to setup, initial 2FA login, first verified archive, and contextual troubleshooting so a new Windows user can follow the README independently.
 
 *Deferred until after first-round trial feedback*: further capabilities—such as bit-verified lossless ALAC → FLAC export for non-ALAC players/DAPs, batch auditing of existing local libraries, or a minimal graphical wrapper—will be scoped only where real usage warrants them.

@@ -509,7 +509,7 @@ class UpstreamSession:
             raise QualityReferenceError("The source quality lookup could not complete",
                                         reason="quality_lookup_failed") from None
 
-    def download_track(self, track_spec: TrackSpec, *, language: str, quality: dict) -> DownloadOutcome:
+    def download_track(self, track_spec: TrackSpec, *, language: str, quality: dict, protected_paths=()) -> DownloadOutcome:
         from src.exceptions import CodecNotFoundException, SongNotPassIntegrityCheckException
         from src.flags import Flags
         from src.models import PlaylistInfo
@@ -558,7 +558,7 @@ class UpstreamSession:
             download.dirPathFormat, download.playlistDirPathFormat = str(album_scope), str(playlist_scope)
             download.afterDownloaded = ""
             with self.runtime.scoped_media(self.root, staging=staging, ffmpeg_bin=self.ffmpeg_bin,
-                                           on_prepared=prepared.append):
+                                           on_prepared=prepared.append, protected_paths=protected_paths):
                 try:
                     self._run(rip_song(), timeout=360)
                 except TimeoutError:
@@ -567,6 +567,8 @@ class UpstreamSession:
                     return DownloadOutcome(False, status="retryable", reason="download_transient_failed")
                 return self._download_outcome(tasks[-1], prepared[-1] if prepared else None, Status, CodecNotFoundException,
                                               SongNotPassIntegrityCheckException)
+        except ToolUnavailableError as error:
+            return DownloadOutcome(False, status="retryable", reason=error.reason, error_type=type(error).__name__)
         except Exception as error:
             return DownloadOutcome(False, status="retryable", reason="download_adapter_failed",
                                    error_type=type(error).__name__)
@@ -577,13 +579,19 @@ class UpstreamSession:
 
     def _download_outcome(self, task, final, status, codec_error, integrity_error) -> DownloadOutcome:
         error = task.error
+        if final is not None:
+            final = scoped(final, self.root / "staging", root=self.root)
+        if isinstance(error, ToolUnavailableError):
+            return DownloadOutcome(False, final if final and final.is_file() else None, "retryable",
+                                   error.reason, type(error).__name__)
+        if final is None and isinstance(error, FileExistsError):
+            return DownloadOutcome(False, status="needs_review", reason="staged_path_conflict",
+                                   error_type=type(error).__name__)
         if isinstance(error, codec_error) or str(error) == "Lossless audio does not exist":
             return DownloadOutcome(False, status="no_alac", reason="no_alac_source")
         if str(error) == "Song not found on Apple Music":
             return DownloadOutcome(False, status="not_found", reason="not_found")
         if final is not None and final.is_file():
-            if isinstance(error, ToolUnavailableError):
-                return DownloadOutcome(False, final, "retryable", error.reason, type(error).__name__)
             if task.status == status.FAILED and not isinstance(error, integrity_error):
                 # finalize() renames the audio before writing tags, cover and lyrics.
                 # Keep it for review with the failed (or potentially skipped) outputs.

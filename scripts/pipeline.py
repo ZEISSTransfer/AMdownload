@@ -10,15 +10,15 @@ import subprocess
 import sys
 
 import backend
-from catalog_metadata import (CatalogParser, build_source_info, default_language_for_regions, extract_edition_markers,
-                              format_edition, normalize_regions, redact_message, report_safe, safe_metadata_text,
+from catalog_metadata import (CatalogParser, build_source_info, default_language_for_regions,
+                              normalize_regions, redact_message, report_safe, safe_metadata_text,
                               source_fields, validate_language_tag)
 import library_index
 from music_qa import catalog_fields, report_fields
 from pipeline_source import (DownloadOutcome, ParsedURL, ResolvedTarget, SessionUnavailableError, TrackNotFoundError,
                              TrackSpec, UnsupportedLinkError, UpstreamSession, is_allowed_apple_redirect_url,
                              parse_apple_music_url, reference_url, submission_reference, submission_url)
-from project_paths import FFMPEG_BIN, ROOT, configure_environment, scoped
+from project_paths import FFMPEG_BIN, ROOT, configure_environment, scoped, scoped_files
 import task_store
 import validate_audio as validation
 
@@ -286,7 +286,7 @@ class PipelineRunner:
             quality = report_fields(quality)
             if track.get("staged_path"):
                 self._check_staged_reference(track, quality)
-        except TrackNotFoundError:
+        except (TrackNotFoundError, validation.ToolUnavailableError):
             raise
         except validation.QualityReferenceError as error:
             if error.reason in {"alac_excluded_by_limits", "quality_lookup_failed"}:
@@ -339,17 +339,23 @@ class PipelineRunner:
             selected = quality["selected_alac"]
             if selected is None:
                 raise validation.NoAlacReferenceError("There is no accepted ALAC source")
-            index_file = scoped(self.root / "reports" / "library-index.json", self.root / "reports", root=self.root)
-            entry = library_index.find_verified_library_entry(library_index.load_index(index_file), track["song_id"],
-                                                              selected, library_root=self.root / "library",
-                                                              digest_fn=validation.digest)
-            if entry:
+            validation.require_validation_tools(self.ffmpeg_bin)
+            index = library_index.load_index(validation._index_path(self.root))
+            match = validation.inspect_existing_library_match(index, track["song_id"], selected, root=self.root,
+                                                              ffmpeg_bin=self.ffmpeg_bin,
+                                                              source_duration=quality["selected_media_duration_seconds"])
+            if entry := match["match"]:
+                track["index_key"] = match["index_key"]
                 self._use_existing_entry(track, entry)
                 return
-            validation.require_validation_tools(self.ffmpeg_bin)
             spec = TrackSpec(**{field.name: track[field.name] for field in fields(TrackSpec) if field.name in track})
             try:
-                outcome = session.download_track(spec, language=track["requested_language"], quality=quality)
+                options = {}
+                if isinstance(session, UpstreamSession):
+                    options["protected_paths"] = {self._staged_path(task, Path(t["staged_path"])) for t in task["tracks"]
+                                                  if t is not track and t.get("staged_path")
+                                                  and t["status"] in {"needs_review", "retryable"}}
+                outcome = session.download_track(spec, language=track["requested_language"], quality=quality, **options)
             except validation.ValidationErrorBase:
                 raise
             except Exception as error:
@@ -368,9 +374,8 @@ class PipelineRunner:
                 task_store.save_task_record(self.root, task)
             if outcome.ok and staged and staged.is_file():
                 self._validate_and_import_track(task, track, staged, quality)
-            elif outcome.reason == "tool_unavailable" and staged:
-                self._save_validation(task, track, validation.failure_record(
-                    staged, validation.ToolUnavailableError("The downloader's media tool was unavailable")))
+            elif outcome.reason == "tool_unavailable":
+                raise validation.ToolUnavailableError("The downloader's media tool was unavailable")
             else:
                 self._set_outcome(track, "retryable" if outcome.ok else outcome.status,
                                   reason=outcome.reason or "download_output_missing", error_type=outcome.error_type,
@@ -378,10 +383,13 @@ class PipelineRunner:
         except validation.ValidationErrorBase as error:
             details = validation.lookup_failure_fields(error)
             if details:
-                if track.get("source"):
-                    track.setdefault("previous_sources", []).append(track["source"])
+                if source := track.get("source"):
+                    track.setdefault("previous_sources", []).append(source)
+                    if source.get("returned_labels"):
+                        for key in catalog_fields(track):
+                            track.pop(key, None)
                 track.pop("catalog_preview", None)
-                for key in (*catalog_fields(track), "expected", "codec_id", "quality_report_path"):
+                for key in ("expected", "codec_id", "quality_report_path"):
                     track.pop(key, None)
                 track.update(details.get("source", {}))
                 track.update(details)
@@ -402,24 +410,9 @@ class PipelineRunner:
             task_store.save_task_record(self.root, task)
 
     def _use_existing_entry(self, track, entry):
-        metadata = {key: safe_metadata_text(entry["metadata"].get(key)) or "" for key in ("title", "artist", "album")}
-        tags = assets = None
-        try:
-            # Sidecars can change independently of the verified audio digest.
-            inspected = validation.inspect_library_artifact(Path(entry["file"]), root=self.root)
-            tags, assets = inspected["tags"], inspected["assets"]
-            metadata.update((key, tags[key]) for key in metadata if tags.get(key))
-        except (OSError, RuntimeError, ValueError) as error:
-            track["artifact_inspection_error"] = type(error).__name__
-        existing_source = source_fields(entry.get("source") or {})
-        edition = (tags or {}).get("edition") or (existing_source.get("returned_labels") or {}).get("edition")
-        if not edition:
-            edition = format_edition(extract_edition_markers(title=metadata["title"], album=metadata["album"]))
+        fields = validation.existing_artifact_fields(entry, root=self.root)
         self._set_outcome(track, "already_in_library")
-        track.update(library_path=entry["file"], existing_library_path=entry["file"], sha256=entry["sha256"],
-                     metadata=metadata, audio=entry["audio"],
-                     validated_at_utc=entry["validated_at_utc"], indexed=True, tags=tags, assets=assets,
-                     tag_warnings=entry.get("tag_warnings", []), existing_edition=edition, existing_source=existing_source or None)
+        track.update(fields)
 
     def _staged_path(self, task, path: Path) -> Path:
         staging = self.root / "staging"
@@ -448,15 +441,23 @@ class PipelineRunner:
                 track["retained_in_staging"] = False
 
     def _apply_validation(self, task, track, record):
+        if not record.get("audio_moved"):
+            for key in ("duplicate_verified", "duplicate_cleaned", "duplicate_cleanup_files", "pcm_verified",
+                        "pcm_match", "pcm_sha256", "existing_pcm_sha256", "existing_library_path", "conflict_detail",
+                        "failed_checks", "replaced_missing_library_path", "coexisting_library_tiers"):
+                track.pop(key, None)
         self._set_outcome(track, record["status"], reason=record.get("reason"), error_type=record.get("error_type"),
                           retry_hint=record.get("retry_hint"))
         for key in ("destination", "library_path", "existing_library_path", "quarantine_path", "sha256", "metadata",
                     "audio", "validated_at_utc", "indexed", "imported", "audio_moved", "sidecar_errors", "pending_sidecars",
                     "failed_checks", "file_unchanged_by_import", "recovered_index", "error_message",
-                    "prior_index_entry", "tags", "assets", "tag_warnings", "tag_expectations"):
+                    "prior_index_entry", "tags", "assets", "tag_warnings", "tag_expectations", "index_key",
+                    "duplicate_verified", "duplicate_cleaned", "duplicate_cleanup_files", "pcm_verified", "pcm_match",
+                    "pcm_sha256", "existing_pcm_sha256", "conflict_detail", "replaced_missing_library_path",
+                    "coexisting_library_tiers", "existing_edition", "existing_source", "passed", "staged_sha256"):
             if key in record:
                 track[key] = record[key]
-        if record.get("actual"):
+        if "audio" not in record and record.get("actual"):
             track["audio"] = record["actual"]
         if record.get("stage"):
             track["stage"] = record["stage"]
@@ -467,6 +468,7 @@ class PipelineRunner:
     def _save_validation(self, task, track, record):
         if track.get("source"):
             record["source"] = track["source"]
+            record.update(source_fields(track["source"]))
         self._apply_validation(task, track, record)
         directory = task_store.task_artifacts_dir(self.root, task["task_id"]) / "validation"
         attempt = task["attempt_count"]
@@ -494,13 +496,13 @@ class PipelineRunner:
         if pending and pending.get("task_id") != task["task_id"]:
             pending = None
         if pending is None and destination is not None:
-            pending = {key: track.get(key) for key in ("song_id", "staged_path", "library_path", "sha256", "metadata",
-                                                       "audio", "validated_at_utc", "task_id", "codec_id", "source",
-                                                       "pending_sidecars", "tags", "assets", "tag_warnings",
+            pending = {key: track.get(key) for key in ("song_id", "index_key", "staged_path", "library_path", "sha256",
+                                                       "metadata", "audio", "validated_at_utc", "task_id", "codec_id",
+                                                       "source", "pending_sidecars", "tags", "assets", "tag_warnings",
                                                        "tag_expectations")}
             pending.update(destination=str(destination), index_written=track.get("indexed", False))
-            if "prior_index_entry" in track:
-                pending["prior_index_entry"] = track["prior_index_entry"]
+            pending.update((key, track[key]) for key in ("prior_index_entry", "replaced_missing_library_path",
+                                                         "coexisting_library_tiers") if key in track)
         if pending is None:
             return False
         record = validation.recover_pending_import(pending, root=self.root, index_writer=self.index_writer,
@@ -509,9 +511,126 @@ class PipelineRunner:
         self._save_validation(task, track, record)
         return True
 
+    def _finalize_task_covers(self, task):
+        if task.get("stage") == "resolve_pending" or any(t["status"] == "retryable" for t in task["tracks"]):
+            return
+        task.pop("cover_finalization_error", None)
+        try:
+            staging = task_store.task_staging_dir(self.root, task["task_id"])
+            folders = {path.parent for path in scoped_files(staging, "cover.*", root=self.root)}
+            if not folders:
+                return
+            pending_folders = set()
+            for entry in library_index.load_pending_index(self.root).values():
+                paths = [entry["staged_path"], *(item["source"] for item in entry.get("pending_sidecars") or [])]
+                pending_folders.update(scoped(Path(p), self.root / "staging", root=self.root).parent for p in paths)
+            tracks_by_folder = {}
+            for track in task["tracks"]:
+                if track.get("staged_path"):
+                    folder = self._staged_path(task, Path(track["staged_path"])).parent
+                    if folder in folders and folder not in pending_folders:
+                        tracks_by_folder.setdefault(folder, []).append(track)
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+            task["cover_finalization_error"] = type(error).__name__
+            return
+
+        finalized = len(task.get("cover_finalization", ()))
+        for folder, tracks in sorted(tracks_by_folder.items()):
+            try:
+                if (any(t["status"] == "needs_review" for t in tracks)
+                        or any(p.suffix.lower() == ".m4a" for p in scoped(folder, staging, root=self.root).iterdir())):
+                    continue
+                self._finalize_covers_in_folder(task, folder, tracks)
+            except (KeyError, TypeError, OSError, ValueError, RuntimeError) as error:
+                task["cover_finalization_error"] = type(error).__name__
+
+        if len(task.get("cover_finalization", ())) > finalized:
+            try:
+                self._prune_task_staging(staging, pending_folders)
+            except (OSError, ValueError, RuntimeError) as error:
+                task["cover_finalization_error"] = type(error).__name__
+
+    def _finalize_covers_in_folder(self, task, folder, tracks):
+        library = self.root / "library"
+        imports = [t for t in tracks if t["status"] == "imported"]
+        if not imports and not any(t["status"] == "already_in_library" and t.get("duplicate_cleaned") for t in tracks):
+            return
+        covers = [scoped(cover, folder, root=self.root) for cover in validation._covers(folder, self.root)]
+        covers = [cover for cover in covers if cover.is_file()]
+        if not covers:
+            return
+        # A sibling can supply artwork on a later attempt. Check ownership before
+        # copying, then refresh even if a prior attempt copied but failed to commit.
+        index_path = validation._index_path(self.root)
+        index = library_index.load_index(index_path) if imports else {}
+        artifacts = []
+        for track in imports:
+            path = scoped(Path(track["library_path"]), library, root=self.root)
+            key = track.get("index_key") or track["song_id"]
+            entry = index.get(key)
+            if (not library_index.valid_entry(entry) or entry.get("task_id") != task["task_id"]
+                    or scoped(Path(entry["file"]), library, root=self.root) != path
+                    or entry["sha256"] != track["sha256"] or validation.digest(path) != track["sha256"]):
+                raise ValueError("Imported album track changed before cover finalization")
+            artifacts.append((track, path, entry))
+        for directory in sorted({path.parent for _, path, _ in artifacts}):
+            for cover in covers:
+                target = scoped(directory / cover.name, directory, root=self.root)
+                if not target.is_file():
+                    try:
+                        validation._copy_no_replace(cover, target, library, self.root)
+                    except FileExistsError:
+                        if not target.is_file():
+                            raise
+                if not target.is_file():
+                    raise OSError("Missing library cover")
+        refresh = []
+        for track, path, entry in artifacts:
+            fields = validation._refresh_artifact(track, path, self.root)
+            if any(entry.get(k) != v or track.get(k) != v for k, v in fields.items()):
+                entry.update(fields)
+                refresh.append((track, fields))
+        if refresh:
+            (self.index_writer or library_index.save_index)(index_path, index)
+            for track, fields in refresh:
+                track.update(fields, assets_refreshed_after_import=True)
+            task_store.save_task_record(self.root, task)
+        action = "archived_to_library" if imports else "cleaned_after_duplicate"
+        for cover in covers:
+            scoped(cover, folder, root=self.root).unlink()
+            task.setdefault("cover_finalization", []).append(report_safe({"file": str(cover), "action": action}))
+
+    def _prune_task_staging(self, staging, pending_folders):
+        directories = [staging]
+        for candidate in directories:
+            folder = scoped(candidate, staging, root=self.root)
+            if folder != candidate or folder in pending_folders:
+                continue
+            for path in folder.iterdir():
+                child = scoped(path, staging, root=self.root)
+                if child == path and child.is_dir():
+                    directories.append(child)
+        for candidate in reversed(directories[1:]):
+            folder = scoped(candidate, staging, root=self.root)
+            if folder == candidate and folder not in pending_folders and not any(folder.iterdir()):
+                folder.rmdir()
+
     def _finish_attempt(self, task, *, open_folder, previously_available=()):
         if task["stage"] == "tracks_pending" and not any(t["status"] == "retryable" for t in task["tracks"]):
             task["stage"] = "complete"
+        self._finalize_task_covers(task)
+        # Release the empty per-task workspace on completion. Folder pruning
+        # never ascends to the workspace itself or the shared .tasks parent.
+        if (task.get("cover_finalization") and task.get("stage") == "complete"
+                and not task.get("cover_finalization_error")):
+            try:
+                staging = task_store.task_staging_dir(self.root, task["task_id"])
+                if staging.is_dir() and not any(staging.iterdir()) and not any(
+                        scoped(Path(entry["staged_path"]), self.root / "staging", root=self.root).is_relative_to(staging)
+                        for entry in library_index.load_pending_index(self.root).values()):
+                    staging.rmdir()
+            except (OSError, ValueError, RuntimeError) as error:
+                task["cover_finalization_error"] = type(error).__name__
         task_store.save_task_record(self.root, task)
         task["attempts"].append({"attempt": task["attempt_count"], "finished_at_utc": task_store.utc_now(),
                                  "status": task["status"], "summary": task["summary"]})
@@ -612,7 +731,26 @@ def format_task_summary(task: dict, *, other_staged_count: int = 0) -> str:
     if task["status"] == "partial":
         completed = sum(track["status"] in task_store.COMPLETE for track in task["tracks"])
         total = sum(track["status"] != "skipped" for track in task["tracks"])
-        lines.append(f"Completed {completed}/{total} audio tracks")
+        missing = task.get("missing_tracks")
+        if missing is None:
+            missing = task_store.missing_tracks(task["tracks"])
+        retryable = [track for track in missing if track["retryable"]]
+        other_missing = [track for track in missing if not track["retryable"]]
+        lines.append(f"Completed {completed}/{total} audio tracks "
+                     f"({len(other_missing)} non-retryable missing, {len(retryable)} retryable)")
+        for heading, tracks in (("Missing tracks (not retryable):", other_missing), ("Retryable tracks:", retryable)):
+            if not tracks:
+                continue
+            lines.append(heading)
+            for track in tracks:
+                order = [f"{label} {track[key]}" for key, label in (("disc_number", "Disc"), ("track_number", "Track"))
+                         if track.get(key)]
+                name = _display_name(track)
+                name = f"{name} ({track['song_id']})" if name else track["song_id"]
+                details = [f"[{track['status']}]", *order, name, track.get("reason")]
+                if track["retryable"] and track.get("lookup_stage"):
+                    details.append(f"Lookup stage {track['lookup_stage']}")
+                lines.append("  " + " · ".join(filter(None, details)))
     for track in task["tracks"]:
         source = track.get("source") or track
         labels = source.get("returned_labels") or {}
@@ -677,12 +815,25 @@ def format_task_summary(task: dict, *, other_staged_count: int = 0) -> str:
             lines.append(f"    {path}")
         if existing_path:
             lines.append(f"    Existing library file {existing_path}")
+        if track.get("duplicate_cleaned"):
+            lines.append("    Staged duplicate verified (PCM match) and cleaned")
+        if track.get("pcm_match") is False:
+            lines.append("    PCM mismatch")
+        elif detail := track.get("conflict_detail"):
+            lines.append(f"    Conflict detail {detail}")
+        if missing_path := track.get("replaced_missing_library_path"):
+            lines.append(f"    Replaced missing library file {missing_path}")
+        if tiers := track.get("coexisting_library_tiers"):
+            lines.append("    Coexisting library tiers " + " · ".join(f"{tier['codec_id']} {tier['file']}" for tier in tiers))
         if track.get("failed_checks"):
             lines.append(f"    Failed checks {', '.join(track['failed_checks'])}")
         for sidecar in track.get("sidecar_errors", []):
             lines.append(f"    Sidecar {sidecar['source']} → {sidecar['target']} ({sidecar['error_type']})")
         if track.get("retry_hint"):
             lines.append(f"    {track['retry_hint']}")
+    if task.get("cover_finalization_error"):
+        lines.append(f"Cover finalization incomplete ({task['cover_finalization_error']}). "
+                     f"Check file access and retry {task['task_id']}.")
     if task.get("folder_open_error"):
         lines.append(f"Explorer could not open the destination ({task['folder_open_error']}).")
     if task.get("retry_hint"):

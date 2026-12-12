@@ -2,11 +2,12 @@
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from catalog_metadata import report_safe, source_fields
+from catalog_metadata import redact_message, report_safe, source_fields
 from project_paths import scoped
 
 
@@ -28,9 +29,26 @@ def atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+def _scoped_index(index_path: Path) -> Path:
+    reports = index_path.parent
+    if reports.name.casefold() == "validation":
+        reports = reports.parent
+    if reports.name.casefold() != "reports":
+        raise ValueError("Expected an index inside reports")
+    return scoped(index_path, reports, root=reports.parent)
+
+
+def _unique_fields(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate index field")
+    return result
+
+
 def load_index(index_path: Path) -> dict[str, dict]:
+    index_path = _scoped_index(index_path)
     try:
-        index = json.loads(index_path.read_text(encoding="utf-8-sig"))
+        index = json.loads(index_path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields)
     except FileNotFoundError:
         return {}
     if not isinstance(index, dict):
@@ -39,19 +57,25 @@ def load_index(index_path: Path) -> dict[str, dict]:
 
 
 def save_index(index_path: Path, index: dict[str, dict]) -> None:
-    atomic_write_json(index_path, index)
+    atomic_write_json(_scoped_index(index_path), report_safe(index))
 
 
 def commit_pending_entry(index_path: Path, pending: dict, entry: dict, *, writer=None) -> tuple[bool, str | None]:
     """Compare the exact prepared/prior snapshot under the caller's RunLock."""
     index = load_index(index_path)
     song_id = pending["song_id"]
-    current = index.get(song_id)
+    key = pending_key(pending, entry)
+    if key is None:
+        return False, None
+    duplicate = duplicate_tier_entry(index, song_id, key, infer_entry_codec_id(entry))
+    if duplicate is not None:
+        return False, duplicate.get("file")
+    current = index.get(key)
     if current == entry:
         return True, None
-    if current != pending.get("prior_index_entry"):
+    if current != pending.get("prior_index_entry") or (current is None and key in index):
         return False, current.get("file") if isinstance(current, dict) else None
-    index[song_id] = entry
+    index[key] = entry
     (writer or save_index)(index_path, index)
     return True, None
 
@@ -76,34 +100,124 @@ def channel_count(channels: str | int) -> int:
     return int(str(channels).split("/", 1)[0])
 
 
+def parse_index_key(key: str) -> tuple[str, str | None]:
+    match = isinstance(key, str) and re.fullmatch(
+        r"([1-9][0-9]*)(?:::(audio-alac-stereo-[1-9][0-9]*-[1-9][0-9]*))?", key)
+    return match.groups() if match else ("", None)
+
+
+def codec_id_for_audio(audio: dict | None) -> str | None:
+    if (isinstance(audio, dict) and audio.get("codec") == "alac"
+            and type(audio.get("channels")) is int and audio["channels"] == 2
+            and all(type(audio.get(key)) is int and audio[key] > 0 for key in ("sample_rate", "bit_depth"))):
+        return f"audio-alac-stereo-{audio['sample_rate']}-{audio['bit_depth']}"
+    return None
+
+
 def infer_entry_codec_id(entry: dict) -> str | None:
-    if entry.get("codec_id") is not None:
-        return entry["codec_id"]
-    audio = entry.get("audio") or {}
-    if audio.get("codec") == "alac" and audio.get("channels") == 2:
-        if audio.get("sample_rate") and audio.get("bit_depth"):
-            return f"audio-alac-stereo-{audio['sample_rate']}-{audio['bit_depth']}"
+    if not isinstance(entry, dict):
+        return None
+    measured = codec_id_for_audio(entry.get("audio"))
+    return measured if entry.get("codec_id") in (None, measured) else None
+
+
+def pending_key(pending, entry):
+    song_id, codec = pending["song_id"], infer_entry_codec_id(entry)
+    key = pending.get("index_key")
+    if key is None:  # Journals predating composite keys always targeted the bare ID.
+        key = song_id
+    owner, tier = parse_index_key(key)
+    if owner and owner == song_id and codec and tier in (None, codec) and pending.get("codec_id") in (None, codec):
+        return key
+    return None
+
+
+def tier_matches(entry: dict, expected_alac: dict | None) -> bool:
+    codec = infer_entry_codec_id(entry)
+    if not codec:
+        return False
+    if expected_alac is None:
+        return True
+    try:
+        return (isinstance(expected_alac, dict) and expected_alac.get("codec", "alac") == "alac"
+                and codec == expected_alac.get("codec_id", codec)
+                and codec == codec_id_for_audio({**expected_alac, "codec": "alac",
+                                                 "channels": channel_count(expected_alac["channels"])}))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def matching_index_entries(index: dict, song_id: str, expected_alac: dict | None = None) -> list[tuple[str, dict]]:
+    matches = []
+    for key, entry in index.items():
+        owner, tier = parse_index_key(key)
+        if (owner and owner == song_id and tier_matches(entry, expected_alac)
+                and tier in (None, infer_entry_codec_id(entry))):
+            matches.append((key, entry))
+    return sorted(matches)
+
+
+def other_tier_entries(index: dict, song_id: str, expected_alac: dict) -> list[tuple[str, dict]]:
+    return [(key, entry) for key, entry in matching_index_entries(index, song_id)
+            if not tier_matches(entry, expected_alac)]
+
+
+def select_index_key(index: dict, song_id: str, codec_id: str | None, *, missing_keys=()) -> str:
+    bare = index.get(song_id)
+    existing_codec = infer_entry_codec_id(bare) if isinstance(bare, dict) else None
+    composite = f"{song_id}::{codec_id}"
+    if isinstance(bare, dict) and existing_codec == codec_id:
+        return song_id
+    if codec_id and composite in index:
+        return composite
+    if codec_id and existing_codec is not None and song_id not in missing_keys:
+        return composite
+    return song_id
+
+
+def duplicate_tier_entry(index: dict, song_id: str, key: str, codec_id: str | None) -> dict | None:
+    if codec_id:
+        return next((entry for other_key, entry in matching_index_entries(index, song_id)
+                     if other_key != key and infer_entry_codec_id(entry) == codec_id), None)
     return None
 
 
 def find_verified_library_entry(index: dict, song_id: str, expected_alac: dict | None, *,
-                                library_root: Path, digest_fn) -> dict | None:
-    try:
-        entry = index[song_id]
-        if not isinstance(entry["metadata"], dict) or not isinstance(entry["validated_at_utc"], str):
-            return None
-        path = scoped(Path(entry["file"]), library_root, root=library_root.parent)
-        if expected_alac is not None:
-            audio = entry["audio"]
-            if (audio["codec"] != "alac" or audio["sample_rate"] != expected_alac["sample_rate"]
-                    or audio["bit_depth"] != expected_alac["bit_depth"]
-                    or audio["channels"] != channel_count(expected_alac["channels"])):
-                return None
-        if path.is_file() and digest_fn(path) == entry["sha256"]:
+                                library_root: Path, digest_fn, verify_audio_fn=None) -> dict | None:
+    """Verify both the file digest and the actual audio, even for legacy entries."""
+    if verify_audio_fn is None:
+        from functools import partial
+        from validate_audio import verify_library_audio
+        verify_audio_fn = partial(verify_library_audio, root=library_root.parent)
+    for _, entry in matching_index_entries(index, song_id, expected_alac):
+        try:
+            if not valid_entry(entry):
+                continue
+            path = scoped(Path(entry["file"]), library_root, root=library_root.parent)
+            if not path.is_file():
+                continue
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            continue
+        try:
+            if digest_fn(path) != entry["sha256"]:
+                continue
+        except OSError:
+            continue
+        result = verify_audio_fn(path, song_id, expected_alac or entry["audio"])
+        if (result.get("ok") if isinstance(result, dict) else result):
             return entry
-    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
-        pass
     return None
+
+
+def valid_entry(entry):
+    return (isinstance(entry, dict) and isinstance(entry.get("file"), str)
+            and Path(entry["file"]).is_absolute() and Path(entry["file"]).suffix.lower() == ".m4a"
+            and redact_message(entry["file"]) == entry["file"]
+            and isinstance(entry.get("metadata"), dict)
+            and all(isinstance(entry["metadata"].get(k), str) and entry["metadata"][k].strip()
+                    for k in ("title", "artist", "album"))
+            and isinstance(entry.get("validated_at_utc"), str) and bool(entry["validated_at_utc"].strip())
+            and isinstance(entry.get("sha256"), str) and bool(re.fullmatch("[0-9a-f]{64}", entry["sha256"])))
 
 
 def pending_index_path(root: Path) -> Path:
@@ -111,19 +225,30 @@ def pending_index_path(root: Path) -> Path:
 
 
 def load_pending_index(root: Path) -> dict[str, dict]:
-    return load_index(pending_index_path(root))
+    pending = load_index(pending_index_path(root))
+    for key, item in pending.items():
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("staged_path", "destination")):
+            raise ValueError("Invalid pending import")
+        destination = scoped(Path(item["destination"]), root / "library", root=root)
+        scoped(Path(item["staged_path"]), root / "staging", root=root)
+        if key != _path_key(destination):
+            raise ValueError("Invalid pending destination")
+    return pending
 
 
 def _path_key(path: Path | str) -> str:
-    return os.path.normcase(str(Path(path).resolve()))
+    return os.path.normcase(str(path))
 
 
 def record_pending_index(root: Path, entry: dict) -> None:
     destination = scoped(Path(entry["destination"]), root / "library", root=root)
     scoped(Path(entry["staged_path"]), root / "staging", root=root)
     pending = load_pending_index(root)
-    pending[_path_key(destination)] = report_safe(entry)
-    atomic_write_json(pending_index_path(root), pending)
+    previous = pending.get(_path_key(destination))
+    if previous is not None and any(previous.get(k) != entry.get(k) for k in ("task_id", "staged_path", "song_id", "sha256")):
+        raise ValueError("Another import owns this pending destination")
+    pending[_path_key(destination)] = entry
+    atomic_write_json(pending_index_path(root), report_safe(pending))
 
 
 def find_pending_index(root: Path, *, staged_path: Path | None = None,
@@ -149,4 +274,4 @@ def clear_pending_index(root: Path, destination: Path | str) -> None:
     destination = scoped(Path(destination), root / "library", root=root)
     pending = load_pending_index(root)
     if pending.pop(_path_key(destination), None) is not None:
-        atomic_write_json(pending_index_path(root), pending)
+        atomic_write_json(pending_index_path(root), report_safe(pending))

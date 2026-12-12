@@ -75,9 +75,28 @@ class DestinationConflictError(ValidationErrorBase):
     reason = "destination_exists"
     retry_hint = None
 
-    def __init__(self, existing_path: Path):
+    def __init__(self, existing_path: Path, *, detail=None, pcm_match=None, pcm_sha256=None,
+                 existing_pcm_sha256=None):
         super().__init__("The destination already exists")
         self.existing_path = existing_path
+        self.conflict_detail = detail
+        self.pcm_match = pcm_match
+        self.pcm_sha256 = pcm_sha256
+        self.existing_pcm_sha256 = existing_pcm_sha256
+
+
+class DuplicateConflictError(ValidationErrorBase):
+    outcome = "needs_review"
+    retry_hint = None
+
+    def __init__(self, existing_path: Path | None, *, reason="pcm_mismatch", detail=None, pcm_match=None,
+                 pcm_sha256=None, existing_pcm_sha256=None):
+        super().__init__("The staged audio needs review against the indexed file", reason=reason)
+        self.existing_path = existing_path
+        self.conflict_detail = detail
+        self.pcm_match = pcm_match
+        self.pcm_sha256 = pcm_sha256
+        self.existing_pcm_sha256 = existing_pcm_sha256
 
 
 def digest(path: Path) -> str:
@@ -104,6 +123,7 @@ def _run_media_tool(tool_name, args, *, ffmpeg_bin=FFMPEG_BIN, timeout=45):
     tool = _tool_path(tool_name, ffmpeg_bin)
     try:
         result = subprocess.run([str(tool), "-protocol_whitelist", "file,pipe", *args],
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if tool_name == "ffplay.exe" else 0,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ToolUnavailableError(f"{tool_name} timed out") from None
@@ -121,7 +141,9 @@ def _run_media_tool(tool_name, args, *, ffmpeg_bin=FFMPEG_BIN, timeout=45):
         "moov atom not found", "error reading header", "error while decoding", "error decoding",
         "decode error", "invalid frame", "invalid sample", "truncated", "end of file",
         "overread", "packet too small", "header missing", "invalid nal", "invalid residual"))
+    # AVERROR_INVALIDDATA is also a high-bit value on Windows (0xBEBBB1B7).
     if (result.returncode < 0 or result.returncode >= 0xC0000000 or access_error
+            or result.returncode in (0x80000003, 0x80000004)
             or (result.returncode or diagnostic) and not media_error):
         raise ToolUnavailableError(f"{tool_name} failed to run reliably (exit {result.returncode})")
     return result
@@ -145,7 +167,7 @@ def _atoms(tags, key):
 
 def _song_id(tags: dict) -> str:
     values = _atoms(tags, "cnID")
-    if not values or not re.fullmatch(r"[1-9][0-9]*", str(values[0])):
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]*", str(values[0])):
         raise FileDefectError("An embedded Apple song ID is required", reason="missing_song_id")
     return str(values[0])
 
@@ -191,10 +213,13 @@ def extract_file_tags(tags):
     return result
 
 
+_COVER_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif"}
+
+
 def _covers(directory, root):
     directory = scoped(directory, directory, root=root)
     for path in sorted(directory.glob("cover.*")):
-        if path.stem.lower() == "cover" and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif"}:
+        if path.stem.lower() == "cover" and path.suffix.lower() in _COVER_EXTENSIONS:
             yield path
 
 
@@ -281,7 +306,8 @@ def _valid_variant(item):
     if library_index.channel_count(item["channels"]) < 1:
         return False
     if item["codec"] == "alac":
-        return (all(type(item[key]) is int and item[key] > 0 for key in ("sample_rate", "bit_depth"))
+        return (library_index.channel_count(item["channels"]) == 2
+                and all(type(item[key]) is int and item[key] > 0 for key in ("sample_rate", "bit_depth"))
                 and item["codec_id"] == f"audio-alac-stereo-{item['sample_rate']}-{item['bit_depth']}")
     patterns = {"aac": r"stereo-\d{3}", "aac-binaural": r"stereo-\d{3}-binaural",
                 "aac-downmix": r"stereo-\d{3}-downmix", "ec3": r"(?:atmos|ec3)-\d{4}", "ac3": r"ac3-\d{3}"}
@@ -327,7 +353,7 @@ def _probe_audio(path: Path, ffmpeg_bin: Path) -> dict:
     probe = _run_media_tool("ffprobe.exe", ["-v", "error", "-select_streams", "a", "-show_entries",
                             "stream=index,codec_name,sample_rate,channels,bits_per_sample,bits_per_raw_sample,duration:format=duration,format_name",
                             "-of", "json", str(path)], ffmpeg_bin=ffmpeg_bin)
-    if probe.returncode:
+    if probe.returncode or probe.stderr.strip():
         raise FileDefectError("ffprobe could not inspect the completed file", reason="ffprobe_rejected_file")
     try:
         info = json.loads(probe.stdout)
@@ -339,6 +365,8 @@ def _probe_audio(path: Path, ffmpeg_bin: Path) -> dict:
     if len(streams) != 1:
         raise FileDefectError("Exactly one audio stream is required", reason="invalid_stream_count")
     stream = streams[0]
+    if not isinstance(stream, dict):
+        raise ToolUnavailableError("ffprobe returned a malformed stream report")
     try:
         return {"codec": stream.get("codec_name"), "sample_rate": int(stream.get("sample_rate", 0)),
                 "bit_depth": int(stream.get("bits_per_raw_sample") or stream.get("bits_per_sample") or 0),
@@ -346,6 +374,124 @@ def _probe_audio(path: Path, ffmpeg_bin: Path) -> dict:
                 "duration_seconds": float(stream.get("duration") or info["format"]["duration"])}
     except (KeyError, TypeError, ValueError):
         raise FileDefectError("The audio stream lacks readable format details", reason="invalid_audio_stream") from None
+
+
+def _decoded_seconds(result):
+    progress = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    out_time = progress.get("out_time_us", "")
+    if not result.returncode and not result.stderr.strip() and (
+            progress.get("progress") != "end" or not re.fullmatch(r"-?\d+", out_time)):
+        raise ToolUnavailableError("ffmpeg returned incomplete decode progress")
+    return (int(out_time) / 1_000_000 if out_time.lstrip("-").isdigit() else 0.0), progress.get("progress")
+
+
+def pcm_sha256(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN,
+               actual: dict | None = None) -> tuple[str, dict]:
+    """Hash native PCM from a scoped ALAC file in one strict decode."""
+    base = root / ("library" if path.is_relative_to(root / "library") else "staging")
+    path = scoped(path, base, root=root)
+    actual = actual or _probe_audio(path, ffmpeg_bin)
+    if (actual["codec"] != "alac" or actual["bit_depth"] not in (16, 24, 32)
+            or actual["sample_rate"] <= 0 or actual["channels"] <= 0):
+        raise FileDefectError("A supported ALAC stream is required for PCM hashing", reason="pcm_decode_failed")
+    result = _run_media_tool("ffmpeg.exe", ["-hide_banner", "-nostdin", "-v", "error", "-xerror",
+                             "-err_detect", "explode", "-i", str(path), "-map", "0:a:0",
+                             "-progress", "pipe:1", "-c:a", f"pcm_s{actual['bit_depth']}le",
+                             "-f", "hash", "-hash", "sha256", "-"],
+                             ffmpeg_bin=ffmpeg_bin, timeout=300)
+    seconds, _ = _decoded_seconds(result)
+    if (result.returncode or result.stderr.strip() or seconds <= 0
+            or not math.isfinite(actual["duration_seconds"]) or abs(seconds - actual["duration_seconds"]) > 0.02):
+        raise FileDefectError("Could not decode and hash the complete ALAC stream", reason="pcm_decode_failed")
+    hashes = re.findall(r"^SHA256=([0-9a-f]{64})$", result.stdout, re.MULTILINE)
+    if len(hashes) != 1:
+        raise ToolUnavailableError("ffmpeg did not return a readable PCM digest")
+    return hashes[0], actual
+
+
+def verify_library_audio(path: Path, song_id: str, expected_alac: dict, *, root: Path = ROOT,
+                         ffmpeg_bin: Path = FFMPEG_BIN) -> dict:
+    path = scoped(path, root / "library", root=root)
+    try:
+        if catalog_id(path) != song_id:
+            return {"ok": False, "detail": "song_id_mismatch"}
+        actual = _probe_audio(path, ffmpeg_bin)
+        if actual["codec"] != "alac":
+            return {"ok": False, "detail": "codec_is_not_alac"}
+        if not library_index.tier_matches({"audio": actual}, expected_alac):
+            return {"ok": False, "detail": "tier_mismatch"}
+        pcm, _ = pcm_sha256(path, root=root, ffmpeg_bin=ffmpeg_bin, actual=actual)
+    except FileDefectError as error:
+        return {"ok": False, "detail": error.reason}
+    except OSError:
+        return {"ok": False, "detail": "library_file_unreadable"}
+    return {"ok": True, "audio": actual, "pcm_sha256": pcm}
+
+
+def inspect_existing_library_match(index: dict, song_id: str, expected_alac: dict, *, root: Path = ROOT,
+                                   ffmpeg_bin: Path = FFMPEG_BIN, source_duration=None) -> dict:
+    base = root / "library"
+    info = {"match": None, "index_key": None, "library_path": None, "pcm_sha256": None,
+            "missing_entries": [], "missing_keys": [], "unverified_entries": [],
+            "other_tier_entries": [], "unverified_other_tier_entries": []}
+    matches = dict(library_index.matching_index_entries(index, song_id, expected_alac))
+    others = dict(library_index.other_tier_entries(index, song_id, expected_alac))
+    for key, entry in index.items():
+        if key != song_id and not (isinstance(key, str) and key.startswith(song_id + "::")):
+            continue
+        if not isinstance(entry, dict):
+            info["unverified_entries"].append((key, entry, None, "invalid_index_entry"))
+            continue
+        try:
+            path = scoped(Path(entry["file"]), base, root=root)
+            if not Path(entry["file"]).is_absolute() or str(path) != redact_message(path) or path.suffix.lower() != ".m4a":
+                raise ValueError("Sensitive library path")
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            info["unverified_entries"].append((key, entry, None, "invalid_index_path"))
+            continue
+        try:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                info["missing_keys"].append(key)
+                if key not in others or key == song_id and not matches:
+                    info["missing_entries"].append((key, entry, path))
+                continue
+            if not path.is_file() or not library_index.valid_entry(entry):
+                detail = "invalid_index_entry"
+            elif key not in matches and key not in others:
+                detail = "inconsistent_index_tier"
+            elif key in matches and len(matches) > 1:
+                detail = "duplicate_index_tier"
+            elif digest(path) != entry["sha256"]:
+                detail = "sha256_mismatch"
+            else:
+                expected = entry["audio"] if key in others else expected_alac
+                verified = verify_library_audio(path, song_id, expected, root=root, ffmpeg_bin=ffmpeg_bin)
+                if not verified["ok"]:
+                    detail = verified["detail"]
+                elif key in others:
+                    info["other_tier_entries"].append({"index_key": key, "file": str(path), "audio": verified["audio"],
+                                                       "codec_id": library_index.infer_entry_codec_id(entry)})
+                    continue
+                elif source_duration is not None and abs(verified["audio"]["duration_seconds"] - source_duration) > 0.02:
+                    detail = "source_duration_mismatch"
+                else:
+                    info.update(match={**entry, "audio": verified["audio"], "file": str(path)},
+                                index_key=key, library_path=path, pcm_sha256=verified["pcm_sha256"])
+                    continue
+        except OSError:
+            detail = "library_file_unreadable"
+        if key in others and library_index.valid_entry(entry):
+            info["unverified_other_tier_entries"].append((key, entry, path, detail))
+        else:
+            info["unverified_entries"].append((key, entry, path, detail))
+
+    if info["unverified_entries"]:
+        info["match"] = None
+    elif len(matches) > 1:
+        info["unverified_entries"].append((song_id, None, None, "duplicate_index_tier"))
+    return info
 
 
 def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT,
@@ -367,9 +513,7 @@ def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT
     decode = _run_media_tool("ffmpeg.exe", ["-hide_banner", "-nostdin", "-v", "error", "-xerror",
                              "-err_detect", "explode", "-i", str(path), "-map", "0:a:0", "-progress",
                              "pipe:1", "-f", "null", "-"], ffmpeg_bin=ffmpeg_bin, timeout=300)
-    progress = dict(line.split("=", 1) for line in decode.stdout.splitlines() if "=" in line)
-    out_time = progress.get("out_time_us", "0")
-    decoded_seconds = int(out_time) / 1_000_000 if out_time.lstrip("-").isdigit() else 0.0
+    decoded_seconds, progress = _decoded_seconds(decode)
     metadata = {key: (_atoms(tags, atom) or [""])[0] for key, atom in
                 (("title", "\xa9nam"), ("artist", "\xa9ART"), ("album", "\xa9alb"))}
     title_matches = metadata["title"] == quality["title"]
@@ -387,7 +531,7 @@ def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT
         "duration_matches_catalog": abs(actual["duration_seconds"] - quality["duration_ms"] / 1000) <= 0.25,
         "full_decode_exit_success": decode.returncode == 0,
         "no_decoder_error_output": not decode.stderr.strip(),
-        "decode_reached_end": progress.get("progress") == "end",
+        "decode_reached_end": progress == "end",
         "metadata_present": all(isinstance(value, str) and value.strip() for value in metadata.values()),
         "title_matches_catalog": title_matches,
         "embedded_song_id_matches_catalog": song_id == quality["song_id"],
@@ -409,7 +553,7 @@ def check(path: Path, *, quality_data=None, quality_path=None, root: Path = ROOT
 
 def _staged_relative(path: Path, root: Path) -> Path:
     relative = path.relative_to(root / "staging")
-    if relative.parts[0] == ".tasks" and len(relative.parts) > 2:
+    if relative.parts[0].casefold() == ".tasks" and len(relative.parts) > 2:
         return Path(*relative.parts[2:])
     return relative
 
@@ -447,6 +591,8 @@ def _sidecars(path: Path, destination: Path, *, include_cover: bool, root: Path)
 
 
 def _copy_no_replace(source: Path, target: Path, base: Path, root: Path) -> None:
+    source = scoped(source, root / "staging", root=root)
+    target = scoped(target, base, root=root)
     temporary = scoped(target.with_name(f".{target.name}.{uuid4().hex}.tmp"), base, root=root)
     try:
         shutil.copy2(source, temporary)
@@ -580,15 +726,25 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
         if recovering:
             # Check before moving even one sidecar. A crash can land the exact
             # prepared index write before the journal acknowledges it.
-            current = library_index.load_index(index_path).get(pending["song_id"])
-            if current == _pending_entry(pending):
+            index = library_index.load_index(index_path)
+            prepared = _pending_entry(pending)
+            key = library_index.pending_key(pending, prepared)
+            if key is None:
+                return _index_conflict(record, None)
+            duplicate = library_index.duplicate_tier_entry(
+                index, pending["song_id"], key, library_index.infer_entry_codec_id(prepared))
+            if duplicate is not None:
+                return _index_conflict(record, duplicate.get("file"))
+            current = index.get(key)
+            if current == prepared:
                 pending["prior_index_entry"] = record["prior_index_entry"] = current
                 pending["index_written"] = record["indexed"] = True
-            elif current != pending.get("prior_index_entry"):
+            elif current != pending.get("prior_index_entry") or (current is None and key in index):
                 # Replaying an already upgraded legacy journal is a no-op only
                 # when *all* fields of the reconstructed entry still match.
                 refreshed = _refresh_artifact(pending, destination, root)
-                if current != _pending_entry({**pending, **refreshed}):
+                prepared = _pending_entry({**pending, **refreshed})
+                if current != prepared:
                     return _index_conflict(record, current.get("file") if isinstance(current, dict) else None)
                 pending["prior_index_entry"] = record["prior_index_entry"] = current
                 pending["index_written"] = record["indexed"] = True
@@ -603,6 +759,7 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
                         or not ((item["action"] == "move" and source.suffix.lower() in {".lrc", ".ttml"}
                                  and source.stem == staged.stem and target == destination.with_suffix(source.suffix))
                                 or (item["action"] == "copy" and source.stem.lower() == "cover"
+                                    and source.suffix.lower() in _COVER_EXTENSIONS
                                     and target.name == source.name))):
                     raise ValueError("Invalid journaled sidecar")
             sidecars = _transfer_plan(plan, base, root, required=True)
@@ -652,7 +809,82 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
     return record
 
 
-def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, task_id: str | None = None,
+def existing_artifact_fields(entry, *, root):
+    """Use the same fresh inspection for pre-download and post-validation hits."""
+    path = scoped(Path(entry["file"]), root / "library", root=root)
+    inspected = inspect_library_artifact(path, root=root)
+    tags = inspected["tags"]
+    metadata = {key: tags.get(key) or safe_metadata_text(entry["metadata"][key])
+                for key in ("title", "artist", "album")}
+    source = source_fields(entry.get("source"))
+    edition = (tags.get("edition") or (source.get("returned_labels") or {}).get("edition")
+               or format_edition(extract_edition_markers(title=metadata["title"], album=metadata["album"])))
+    warnings = entry.get("tag_warnings")
+    return report_safe(dict(library_path=str(path), existing_library_path=str(path), sha256=entry["sha256"],
+                            metadata=metadata, audio=entry["audio"], validated_at_utc=entry["validated_at_utc"],
+                            indexed=True, tags=tags, assets=inspected["assets"], existing_edition=edition,
+                            existing_source=source or None, tag_warnings=[w for w in warnings if isinstance(w, str)]
+                            if isinstance(warnings, list) else []))
+
+
+def _cleanup_staged_duplicate(path, record, match_info, staged_pcm, root):
+    existing = match_info["match"]
+    existing_path = str(match_info["library_path"])
+    removed = []
+    record.update(existing_library_path=existing_path, duplicate_verified=True, duplicate_cleanup_files=removed,
+                  pcm_verified=True, pcm_match=True, pcm_sha256=staged_pcm, existing_pcm_sha256=match_info["pcm_sha256"])
+    try:
+        fields = existing_artifact_fields(existing, root=root)
+        if digest(match_info["library_path"]) != existing["sha256"] or digest(path) != record["sha256"]:
+            raise DuplicateConflictError(Path(existing_path), reason="file_changed_during_verification")
+        # Remove the audio last so a failed lyric cleanup can be retried from staging.
+        candidates = [path.with_suffix(".lrc"), path.with_suffix(".ttml"), path]
+        for candidate in candidates:
+            if scoped(candidate, root / "staging", root=root) != candidate:
+                raise ValueError("Duplicate cleanup path was redirected")
+        for candidate in candidates:
+            try:
+                scoped(candidate, path.parent, root=root).unlink()
+                removed.append(str(candidate))
+            except FileNotFoundError:
+                if candidate == path:
+                    raise
+    except (DuplicateConflictError, ToolUnavailableError):
+        raise
+    except FileDefectError:
+        raise DuplicateConflictError(Path(existing_path), reason="existing_file_unverified") from None
+    except OSError as error:
+        record.update(status="retryable", stage="staged_pending_validation", imported=False,
+                      reason="duplicate_cleanup_failed", retained_in_staging=path.is_file(),
+                      error_type=type(error).__name__,
+                      retry_hint="Close any programs using the staged duplicate or lyrics, then retry.")
+        return record
+    except (ValueError, RuntimeError):
+        raise DuplicateConflictError(Path(existing_path), reason="unsafe_duplicate_cleanup_path") from None
+    record.update(status="already_in_library", stage="complete", imported=False, passed=True,
+                  staged_sha256=record["sha256"], index_key=match_info["index_key"], duplicate_cleaned=True,
+                  retained_in_staging=False, **fields)
+    record.update(source_fields(record.get("source")))
+    return record
+
+
+def _destination_conflict_detail(destination, index, song_id, other_tiers, root):
+    if any(Path(tier["file"]) == destination for tier in other_tiers):
+        return "different_tier_path_conflict"
+    for key, entry in index.items():
+        owner = library_index.parse_index_key(key)[0]
+        if not owner or not isinstance(entry, dict):
+            continue
+        try:
+            if scoped(Path(entry["file"]), root / "library", root=root) == destination:
+                return "different_tier_path_conflict" if owner == song_id else "different_song_path_conflict"
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            continue
+    return "unindexed_destination"
+
+
+def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN,
+                            task_id: str | None = None,
                             source_info: dict | None = None, index_writer=None, sidecar_transfer=None,
                             checkpoint=None) -> dict:
     root = root.resolve()
@@ -661,18 +893,51 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, task
     destination = scoped(base / _staged_relative(path, root), base, root=root)
     if any(redact_message(value) != str(value) for value in (path, destination)):
         raise ValidationErrorBase("Rename the sensitive file path before import", reason="private_file_path")
+    index = library_index.load_index(_index_path(root))
+    song_id, expected = record["song_id"], record["expected"]
+    match_info = inspect_existing_library_match(index, song_id, expected, root=root, ffmpeg_bin=ffmpeg_bin,
+                                                source_duration=record["source_media_duration_seconds"])
+    if match_info["match"] is not None:
+        if source_info:
+            record["source"] = source_fields(source_info)
+        staged_pcm, _ = pcm_sha256(path, root=root, ffmpeg_bin=ffmpeg_bin, actual=record["actual"])
+        existing_path, existing_pcm = match_info["library_path"], match_info["pcm_sha256"]
+        if staged_pcm == existing_pcm:
+            return _cleanup_staged_duplicate(path, record, match_info, staged_pcm, root)
+        conflict = {"detail": "pcm_mismatch", "pcm_match": False, "pcm_sha256": staged_pcm,
+                    "existing_pcm_sha256": existing_pcm}
+        if destination == existing_path:
+            raise DestinationConflictError(existing_path, **conflict)
+        raise DuplicateConflictError(existing_path, **conflict)
+
+    if match_info["unverified_entries"]:
+        _, _, existing_path, detail = match_info["unverified_entries"][0]
+        if destination == existing_path:
+            raise DestinationConflictError(existing_path, detail=f"existing_file_unverified:{detail}")
+        raise DuplicateConflictError(existing_path, reason="existing_file_unverified", detail=detail)
+
+    if missing := match_info["missing_entries"]:
+        record["replaced_missing_library_path"] = str(missing[0][2])
+    other_tiers = match_info["other_tier_entries"]
+    if other_tiers:
+        record["coexisting_library_tiers"] = [{key: tier[key] for key in ("codec_id", "file", "audio")}
+                                              for tier in other_tiers]
     if destination.exists():
-        raise DestinationConflictError(destination)
-    codec_id = record["expected"].get("codec_id") if task_id else None
-    prior = library_index.load_index(_index_path(root)).get(record["song_id"])
+        detail = _destination_conflict_detail(destination, index, song_id, other_tiers, root)
+        raise DestinationConflictError(destination, detail=detail)
+    effective_codec_id = expected.get("codec_id") or library_index.codec_id_for_audio(record["actual"])
+    index_key = library_index.select_index_key(index, song_id, effective_codec_id, missing_keys=match_info["missing_keys"])
+    prior = index.get(index_key)
+    codec_id = effective_codec_id if task_id is not None else None
     source_info = source_fields(source_info or record.get("source") or {}) or None
-    pending = {"song_id": record["song_id"], "staged_path": str(path), "destination": str(destination),
-               "signed_urls_saved": False,
-               "prior_index_entry": prior,
+    pending = {"song_id": song_id, "index_key": index_key, "staged_path": str(path), "destination": str(destination),
+               "signed_urls_saved": False, "prior_index_entry": prior,
                "library_path": str(destination), "sha256": record["sha256"], "metadata": record["metadata"],
                "audio": record["actual"], "validated_at_utc": record["checked_at_utc"], "codec_id": codec_id,
                "tags": record.get("tags"), "tag_expectations": record.get("tag_expectations"),
                "task_id": task_id, "source": source_info, "pending_sidecars": None, "index_written": False}
+    pending.update((key, record[key]) for key in ("replaced_missing_library_path", "coexisting_library_tiers")
+                   if key in record)
     # The recovery information survives termination immediately after the rename.
     library_index.record_pending_index(root, pending)
     try:
@@ -683,7 +948,7 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, task
 
     record.update(library_path=str(destination), destination=str(destination), audio_moved=True,
                   indexed=False, audio=pending["audio"], validated_at_utc=pending["validated_at_utc"],
-                  source=source_info, codec_id=codec_id, prior_index_entry=prior)
+                  source=source_info, codec_id=codec_id, index_key=index_key, prior_index_entry=prior)
     try:
         record["sha256_after_move"] = digest(destination)
     except OSError as error:
@@ -729,8 +994,12 @@ def failure_record(path: Path, error: ValidationErrorBase) -> dict:
               "signed_urls_saved": False}
     if error.retry_hint:
         record["retry_hint"] = error.retry_hint
-    if isinstance(error, DestinationConflictError):
-        record["existing_library_path"] = str(error.existing_path)
+    if isinstance(error, (DestinationConflictError, DuplicateConflictError)):
+        if error.existing_path is not None:
+            record["existing_library_path"] = str(error.existing_path)
+        for key in ("conflict_detail", "pcm_match", "pcm_sha256", "existing_pcm_sha256"):
+            if (value := getattr(error, key)) is not None:
+                record[key] = value
     record.update(lookup_failure_fields(error))
     return record
 
@@ -753,6 +1022,8 @@ def validate_staged_file(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FF
                          task_id=None, source_info=None, index_writer=None, sidecar_transfer=None,
                          checkpoint=None) -> dict:
     path = scoped(path, root / "staging", root=root)
+    if path.suffix.lower() != ".m4a":
+        raise ValueError("Expected a staged M4A file")
     record = {}
     try:
         record = check(path, quality_data=quality_data, quality_path=quality_path, root=root, ffmpeg_bin=ffmpeg_bin)
@@ -760,13 +1031,13 @@ def validate_staged_file(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FF
             record["failed_checks"] = [key for key, passed in record["checks"].items() if not passed]
             raise FileDefectError("The staged file failed one or more validation checks")
         if import_files:
-            return import_validated_record(path, record, root=root, task_id=task_id, source_info=source_info,
+            return import_validated_record(path, record, root=root, ffmpeg_bin=ffmpeg_bin, task_id=task_id, source_info=source_info,
                                            index_writer=index_writer, sidecar_transfer=sidecar_transfer,
                                            checkpoint=checkpoint)
         record["status"] = "validated"
     except ValidationErrorBase as error:
         failure = failure_record(path, error)
-        if isinstance(error, DestinationConflictError):
+        if isinstance(error, (DestinationConflictError, DuplicateConflictError)):
             failure["passed"] = record["passed"]
         record.update(failure)
         if isinstance(error, FileDefectError):
@@ -899,7 +1170,7 @@ def main(args, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN) -> bool:
         directory = scoped(root / "reports" / "validation", root / "reports", root=root)
         results = []
         for path in dict.fromkeys(paths):
-            record = report_safe(_standalone_record(path, args, runner))
+            record = _standalone_record(path, args, runner)
             if record["status"] == "retryable" and args.import_files and record.get("task_id"):
                 record["retry_command"] = task_store.retry_command(root, record["task_id"])
             elif record["status"] == "retryable":
@@ -911,7 +1182,10 @@ def main(args, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN) -> bool:
                     fetch += f" --language {args.language}"
                 action = " --import" if args.import_files else ""
                 record["retry_command"] = f'"{sys.executable}" -B "{root / "scripts" / "validate_audio.py"}"{action}{fetch} "{path}"'
+            record = report_safe(record)
             if song_id := record.get("song_id"):
+                if not isinstance(song_id, str) or not re.fullmatch(r"[1-9][0-9]*", song_id):
+                    raise ValueError("Invalid report song ID")
                 report_path = scoped(directory / f"{song_id}.json", directory, root=root)
                 library_index.atomic_write_json(report_path, record)
             results.append(record)
@@ -923,7 +1197,7 @@ def main(args, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN) -> bool:
                 break
         library_index.atomic_write_json(run_path, results)
         library_index.atomic_write_json(scoped(directory / "latest-run.json", directory, root=root), results)
-        return all(record["status"] in {"validated", "imported"} for record in results)
+        return all(record["status"] in {"validated", "imported", "already_in_library"} for record in results)
 
 
 if __name__ == "__main__":

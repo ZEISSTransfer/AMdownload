@@ -1,7 +1,7 @@
 """Exercise the installed pinned adapter offline, in a process separate from orchestration tests."""
 
 import asyncio
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -15,14 +15,18 @@ import httpx
 
 sys.dont_write_bytecode = True
 
-from pipeline import PipelineRunner
+from pipeline import PipelineRunner, format_task_summary
 from pipeline_source import (TrackNotFoundError, UnsupportedLinkError, UpstreamSession, guard_web_requests,
                              inspect_catalog_track)
-from project_paths import scoped
-from validate_audio import QualityReferenceError
-from verify_synthetic_library import cleanup_work_dir, create_work_dir, make_audio, require
+from project_paths import FFMPEG_BIN, scoped
+from task_store import task_record_path
+from validate_audio import QualityReferenceError, ToolUnavailableError, _probe_audio, validate_staged_file
+from verify_synthetic_library import (HI_RES, STANDARD, cleanup_work_dir, create_work_dir, ffmpeg, library_snapshot, make_audio,
+                                     read_json, require, require_accepted, require_backend_stopped, write_quality)
 
 SONG = "910000001"
+HIKARI = "1444573374"
+UNAVAILABLE = "910000009"
 MASTER = """#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-16",NAME="ALAC",CHANNELS="2",SAMPLE-RATE=44100,BIT-DEPTH=16
 #EXT-X-STREAM-INF:BANDWIDTH=980000,AVERAGE-BANDWIDTH=900000,AUDIO="audio-alac-stereo-44100-16"
@@ -34,10 +38,19 @@ MEDIA = """#EXTM3U
 audio.m4a
 #EXT-X-ENDLIST
 """
+HI_RES_MASTER = MASTER.replace("44100-16", "96000-24").replace("SAMPLE-RATE=44100,BIT-DEPTH=16",
+                                                               "SAMPLE-RATE=96000,BIT-DEPTH=24")
+
+
+class OfflineBackend:
+    @staticmethod
+    def acquire_backend():
+        return False, None, {"running": True, "ready": True, "regions": ["cn"]}
 
 
 class Catalog:
     mode = "ok"
+    cover = b"fixture cover"
 
     def __init__(self):
         self.public = []
@@ -46,6 +59,7 @@ class Catalog:
         self.statuses = {}
         self.headers = {"jp": "ja", "us": "en-US"}
         self.manifest_status = 200
+        self.master = MASTER
 
     def respond(self, request):
         host, path = request.url.host, request.url.path
@@ -66,11 +80,11 @@ class Catalog:
         if path == "/m3u8":
             return httpx.Response(200, json={"code": 0, "data": {"m3u8": "https://cdn.invalid/master.m3u8"}})
         if path == "/master.m3u8":
-            return httpx.Response(self.manifest_status, text=MASTER)
+            return httpx.Response(self.manifest_status, text=self.master)
         if path == "/media.m3u8":
             return httpx.Response(200, text=MEDIA)
         if path == "/cover.jpg":
-            return httpx.Response(200, content=b"fixture cover")
+            return httpx.Response(200, content=self.cover)
         if path == "/lyrics":
             return httpx.Response(200, json={"code": 0, "data": {"lyrics": "<tt><body>Fixture</body></tt>"}})
         if path == "/error":
@@ -85,6 +99,8 @@ class Catalog:
             self.song_checks.append((request.method, region, request.url.params.get("l")))
             if self.mode == "regional":
                 status = self.statuses.get((request.method, region), 200)
+                if status == "timeout":
+                    raise TimeoutError("Synthetic availability timeout")
                 if status == "empty":
                     return httpx.Response(200, json={"data": []})
                 if status == "missing_relationships":
@@ -94,6 +110,8 @@ class Catalog:
                     return httpx.Response(status)
                 title, artist, album_name = (("光 (Remastered 2018)", "宇多田 ヒカル", "初恋 - EP") if region == "jp"
                                              else ("Hikari (Remastered 2018)", "Hikaru Utada", "First Love - EP"))
+                if identifier == UNAVAILABLE:
+                    title, artist, album_name = "赤黑断龙", "Fixture Artist", "Fixture Album"
                 attr.update(name=title, artistName=artist, albumName=album_name, genreNames=["J-Pop"], trackNumber=3,
                             releaseDate="2018-11-06", isrc="JPABC1800001", isAppleDigitalMaster=True, audioLocale="ja",
                             composerName="作曲者", contentRating="clean", hasLyrics=True, hasTimeSyncedLyrics=True,
@@ -345,11 +363,6 @@ def album_boundary(root, catalog):
     from src.config import Config
     from creart import it
 
-    class OfflineBackend:
-        @staticmethod
-        def acquire_backend():
-            return False, None, {"running": True, "ready": True, "regions": ["cn"]}
-
     catalog.mode = "mixed"
     source = make_audio(root / "fixture", "910000002", seconds=2)
     session = UpstreamSession(root=root)
@@ -397,6 +410,211 @@ def album_boundary(root, catalog):
                 f"Finalization error was lost ({track.get('reason')}, {track.get('error_type')})")
         path = scoped(Path(track["staged_path"]), root / "staging" / ".tasks" / task["task_id"], root=root)
         require(path.is_file() and not (root / "library").exists(), "Failed finalization lost or imported the audio")
+
+
+def staged_aac_not_treated_as_existing_alac(root, catalog):
+    from src import rip
+    from src.task import Status
+
+    catalog.mode = "ok"
+    catalog.master = HI_RES_MASTER
+    cover = scoped(root / "tmp" / "adapter-cover.jpg", root / "tmp", root=root)
+    ffmpeg(root, "-f", "lavfi", "-i", "color=c=navy:s=32x32", "-frames:v", "1", "-update", "1", str(cover))
+    old_cover, catalog.cover = catalog.cover, cover.read_bytes()
+    try:
+        for name, codec in (("aac", "aac"), ("wrong-tier", "alac"), ("probe-unavailable", "alac")):
+            case_root = scoped(root / name, root, root=root)
+            case_root.mkdir()
+            bad = make_audio(case_root, SONG, seconds=2, spec=STANDARD, codec=codec, title="Fixture")
+            good = make_audio(case_root, SONG, seconds=2, spec=HI_RES, title="Fixture",
+                              relative_path=Path("Clear Fixture", "Selected ALAC.m4a"))
+            actual = _probe_audio(bad, FFMPEG_BIN)
+            require(actual["codec"] == codec and actual["sample_rate"] == STANDARD[0]
+                    and (codec == "aac" or actual["bit_depth"] == STANDARD[1]), "Invalid staged guard fixture.")
+
+            session = UpstreamSession(root=case_root)
+            media_scope = session.runtime.scoped_media
+            checked, planted, downloads = [], [], []
+
+            @contextmanager
+            def plant_stale(*args, **kwargs):
+                with media_scope(*args, **kwargs) as paths:
+                    check_exists = rip.check_song_exists
+
+                    def check_stale(metadata, codec, playlist=None):
+                        final, _ = paths(codec, metadata, playlist, create=False)
+                        if not planted:
+                            final.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(bad, final)
+                            planted.append(final)
+                        exists = check_exists(metadata, codec, playlist)
+                        checked.append(exists)
+                        return exists
+
+                    with patch.object(rip, "check_song_exists", check_stale):
+                        yield paths
+
+            async def synthetic_stream(task, timeout_sec):
+                # Supply clear ALAC bytes at the real ripper's streaming boundary.
+                final, part = rip.prepare_paths("alac", task.metadata, task.playlist)
+                require([final] == planted and (task.metadata.sample_rate, task.metadata.bit_depth) == HI_RES,
+                        "The stale fixture did not occupy the exact selected ALAC path.")
+                downloads.append(final)
+                shutil.copy2(good, part)
+                require(await rip.run_sync(rip.finalize_and_verify, str(part), str(final), task.metadata, "alac", task.logger),
+                        "The real ripper could not finalize the ALAC fixture.")
+                task.update_status(Status.DONE)
+
+            directory = str(case_root / "staging" / "{album_artist}" / "{album}")
+            probe_error = ToolUnavailableError("Synthetic probe failure") if name == "probe-unavailable" else None
+            with (PipelineRunner(root=case_root, session_factory=lambda: session, backend_controller=OfflineBackend()) as runner,
+                  patch.multiple(session.config.download, dirPathFormat=directory, playlistDirPathFormat=directory,
+                                 songNameFormat="{title}", streamDecrypt=True),
+                  patch.object(session.runtime, "scoped_media", plant_stale),
+                  patch.object(session.runtime, "_probe_audio", wraps=_probe_audio, side_effect=probe_error) as probe,
+                  patch.object(session.ripper, "_rip_song_stream", synthetic_stream)):
+                task = runner.submit_url(f"https://music.apple.com/cn/song/{SONG}")
+            track, = task["tracks"]
+            final, = planted
+            probe.assert_called_once_with(final, session.ffmpeg_bin)
+            require(final == Path(track.get("staged_path", final))
+                    and final.is_relative_to(case_root / "staging" / ".tasks" / task["task_id"]),
+                    "The real ripper used a path outside the task's staging directory.")
+            if probe_error:
+                require(track["status"] == "retryable" and track["reason"] == "tool_unavailable" and "FFmpeg" in track["retry_hint"]
+                        and "staged_path" not in track and not downloads and final.is_file()
+                        and not (case_root / "library").exists() and not (case_root / "quarantine").exists(),
+                        "An unavailable probe with no prepared path did not retain the staged file for retry.")
+                continue
+            require(checked == [False, False] and downloads == [final], f"The {name} guard did not download the selected tier.")
+            require(track["status"] == "imported",
+                    f"The {name} replacement returned {track['status']} ({track.get('reason')}, {track.get('error_type')}).")
+            require(track["audio"]["codec"] == "alac" and (track["audio"]["sample_rate"], track["audio"]["bit_depth"]) == HI_RES
+                    and not final.exists() and Path(track["library_path"]).is_file(),
+                    "The staged AAC or wrong-tier ALAC was treated as a finished download.")
+            require_accepted(read_json(Path(track["validation_report_path"])), SONG)
+    finally:
+        catalog.master = MASTER
+        catalog.cover = old_cover
+
+
+def cross_region_three_case_adapter(root, catalog):
+    case_root = scoped(root / "cross-region", root, root=root)
+    case_root.mkdir()
+    title = "Hikari (Remastered 2018)"
+    path = make_audio(case_root, HIKARI, seconds=2, spec=HI_RES, title=title,
+                      relative_path=Path("CN", title + ".m4a"))
+    quality = write_quality(case_root, path, HIKARI, HI_RES)
+    seeded = validate_staged_file(path, root=case_root, quality_data={**quality, "title": title})
+    require_accepted(seeded, HIKARI)
+    require(seeded["status"] == "imported", "The CN fixture failed to import.")
+    before = library_snapshot(case_root)
+    catalog.mode = "regional"
+    catalog.master = HI_RES_MASTER
+    catalog.song_checks.clear()
+    session = UpstreamSession(root=case_root)
+    try:
+        with (PipelineRunner(root=case_root, session_factory=lambda: session, backend_controller=OfflineBackend()) as runner,
+              patch.object(session, "download_track", side_effect=AssertionError("Unexpected download")) as download):
+            jp = runner.submit_url(f"https://music.apple.com/jp/song/{HIKARI}", language="zh-Hans-CN")
+            jp_path = task_record_path(case_root, jp["task_id"])
+            jp_before = jp_path.read_bytes()
+            us = runner.submit_url(f"https://music.apple.com/us/song/{HIKARI}", language="zh-Hans-CN")
+            for region, receipt, returned in (("jp", jp, "光 (Remastered 2018)"), ("us", us, title)):
+                track, = receipt["tracks"]
+                require(receipt["status"] == "already_in_library" and track["library_path"] == seeded["library_path"]
+                        and track["audio"]["sample_rate"] == HI_RES[0] and track["audio"]["bit_depth"] == HI_RES[1]
+                        and track["source"]["returned_labels"]["title"] == returned and track["metadata"]["title"] == title
+                        and track["source"]["lookup_checks"] == {region: 200, "cn": 200}
+                        and track["source"]["availability_region"] == "cn" and track["index_key"] == HIKARI,
+                        "The real adapter missed the CN library tier or lost the regional provenance.")
+            us_path = task_record_path(case_root, us["task_id"])
+            require(jp_path != us_path and jp_path.read_bytes() == jp_before and read_json(jp_path) == jp and read_json(us_path) == us
+                    and catalog.song_checks == [("GET", "jp", "zh-Hans-CN"), ("HEAD", "cn", None),
+                                                ("GET", "us", "zh-Hans-CN"), ("HEAD", "cn", None)],
+                    "The regional receipts or actual catalog requests were not independent.")
+            us_before = us_path.read_bytes()
+
+            for method, region, code, status, reason in (
+                    ("HEAD", "cn", 404, "not_found", "unavailable_in_account_region"),
+                    ("GET", "us", 404, "not_found", "not_found_in_link_catalog"),
+                    ("GET", "us", "empty", "not_found", "not_found_in_link_catalog"),
+                    ("HEAD", "cn", 429, "retryable", "quality_lookup_failed"),
+                    ("HEAD", "cn", 503, "retryable", "quality_lookup_failed"),
+                    ("HEAD", "cn", "timeout", "retryable", "quality_lookup_failed")):
+                catalog.statuses.clear()
+                catalog.statuses[method, region] = code
+                receipt = runner.submit_url(f"https://music.apple.com/us/song/{UNAVAILABLE}")
+                track, = receipt["tracks"]
+                account_check = region == "cn"
+                require(track["status"] == status and track["reason"] == reason
+                        and track["lookup_stage"] == ("account_catalog" if account_check else "link_catalog")
+                        and track["lookup_checks"] == ({"us": 200, "cn": code} if account_check else {"us": code})
+                        and ("catalog_preview" in track) == account_check
+                        and ("retry_hint" in receipt) == (status == "retryable")
+                        and not any(secret in format_task_summary(receipt) + json.dumps(receipt)
+                                    for secret in ("https://", "sig=private", "eyJfixture")),
+                        "The real adapter lost availability distinctions, retry guidance or privacy.")
+                if account_check:
+                    require(track["catalog_preview"]["title"] == "赤黑断龙"
+                            and track["catalog_preview"]["returned_language"] == "en-US", "The US preview was lost.")
+            download.assert_not_called()
+            require(jp_path.read_bytes() == jp_before and us_path.read_bytes() == us_before and library_snapshot(case_root) == before,
+                    "The cross-region checks changed an existing receipt or library file.")
+    finally:
+        catalog.statuses.clear()
+        catalog.master = MASTER
+
+
+def ripper_staged_guard(root, catalog):
+    from types import SimpleNamespace
+    from src import rip, save
+    from src.metadata import SongMetadata
+    from src.task import Status
+
+    case = scoped(root / "ripper-guard", root, root=root)
+    case.mkdir()
+    staging = case / "staging"
+    final = make_audio(case, SONG, seconds=2, relative_path=Path("guard.m4a"))
+    metadata = SongMetadata(song_id=SONG)
+    session = UpstreamSession(root=case)
+    runtime = session.runtime
+    prepared = []
+    try:
+        with (runtime.scoped_media(case, on_prepared=prepared.append),
+              patch.object(runtime.utils, "get_song_name_and_dir_path", return_value=("guard", staging))):
+            require(not rip.check_song_exists(metadata, "alac"), "Ripper reused audio before selecting a tier.")
+            metadata.set_bit_depth_and_sample_rate(STANDARD[1], STANDARD[0])
+            for wrong in (None, "910000999"):
+                metadata.song_id = wrong
+                require(not rip.check_song_exists(metadata, "alac"), "Ripper reused a missing or incorrect song ID.")
+            metadata.song_id = SONG
+            failure = ToolUnavailableError("Synthetic decoder failure")
+            with patch.object(runtime, "_run_media_tool", side_effect=failure):
+                expect(ToolUnavailableError, lambda: rip.check_song_exists(metadata, "alac"))
+                expect(ToolUnavailableError, lambda: save.ffmpeg_reencapsulate(final))
+            for candidate in (None, final):
+                outcome = session._download_outcome(SimpleNamespace(error=failure), candidate, Status, KeyError, ValueError)
+                require(outcome.reason == "tool_unavailable" and outcome.status == "retryable" and not outcome.ok
+                        and outcome.staged_path == candidate, "A media tool failure was misclassified.")
+            require(not prepared and rip.check_song_exists(metadata, "alac") and prepared == [final],
+                    "Verified ALAC was not the sole prepared path.")
+            with final.open("r+b") as stream:
+                stream.truncate(final.stat().st_size * 3 // 4)
+            require(not rip.check_song_exists(metadata, "alac") and prepared == [final],
+                    "The pinned adapter reused corrupt ALAC.")
+        with (runtime.scoped_media(case, protected_paths={final}),
+              patch.object(runtime.utils, "get_song_name_and_dir_path", return_value=("guard", staging))):
+            expect(FileExistsError, lambda: rip.prepare_paths("alac", metadata))
+        if os.name == "nt":
+            import _winapi
+            alias = staging / "alias"
+            _winapi.CreateJunction(str(case), str(alias))
+            with (runtime.scoped_media(case), patch.object(runtime.utils, "get_song_name_and_dir_path",
+                                                            return_value=("guard", alias))):
+                expect(ValueError, lambda: rip.check_song_exists(metadata, "alac"))
+    finally:
+        session.close()
 
 
 def diagnostic_ui(root, legacy):
@@ -471,6 +689,7 @@ def main():
         return connect(sock, address)
     try:
         (root / "tmp").mkdir()
+        require_backend_stopped(root)
         with (patch.object(httpx.Client, "_init_transport", return_value=transport),
               patch.object(httpx.AsyncClient, "_init_transport", return_value=transport),
               patch.object(httpx.Client, "_transport_for_url", return_value=transport),
@@ -481,6 +700,9 @@ def main():
                                      ("concurrent_catalog_evidence", concurrent_catalog_evidence, catalog),
                                      ("standalone_music_qa_storefronts", standalone_music_qa_storefronts, catalog),
                                      ("album_metadata_and_sidecar", album_boundary, catalog),
+                                     ("staged_aac_not_treated_as_existing_alac", staged_aac_not_treated_as_existing_alac, catalog),
+                                     ("cross_region_three_case_adapter", cross_region_three_case_adapter, catalog),
+                                     ("ripper_staged_guard", ripper_staged_guard, catalog),
                                      ("legacy_logging_and_scope", diagnostic_ui, True),
                                      ("tui_logging_and_scope", diagnostic_ui, False)):
                 try:
@@ -490,6 +712,7 @@ def main():
                     from validate_audio import redact_message
                     report["cases"][name] = {"passed": False, "error": type(error).__name__,
                                              "detail": redact_message(error)[:200]}
+        require_backend_stopped(root)
         report["all_passed"] = all(case["passed"] for case in report["cases"].values())
     finally:
         os.chdir(previous)

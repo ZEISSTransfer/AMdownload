@@ -1,27 +1,45 @@
 """A small local menu for the independently playable, validated ALAC library."""
-import json
-from pathlib import Path
-import subprocess
+from catalog_metadata import redact_message
+from library_index import load_index
+from playback_check import playback_path
+from project_paths import ROOT, configure_environment
+from validate_audio import ToolUnavailableError, _run_media_tool, digest
 
-from launch import ROOT, FFMPEG_BIN
 
-index_path = ROOT / 'reports' / 'library-index.json'
-index = json.loads(index_path.read_text(encoding='utf-8')) if index_path.exists() else {}
-if not index:
-    print('No validated tracks in the library yet.')
-    raise SystemExit(0)
-entries=list(index.values())
-for number,entry in enumerate(entries,1):
-    audio=entry['audio']
-    print(f"{number}. {entry['metadata']['artist']} - {entry['metadata']['title']} ({audio['bit_depth']}bit/{audio['sample_rate']/1000:g}kHz)")
-try:
-    choice=int(input('Choose a number to play locally (Enter cancels): '))-1
-except (ValueError,EOFError,KeyboardInterrupt):
-    raise SystemExit(0)
-if not 0<=choice<len(entries):
-    raise SystemExit('Invalid selection')
-path=Path(entries[choice]['file']).resolve()
-if not path.is_relative_to((ROOT/'library').resolve()):
-    raise SystemExit('File is outside the validated library')
-raise SystemExit(subprocess.call([str(FFMPEG_BIN/'ffplay.exe'),'-hide_banner','-loglevel','warning',
-                                 '-autoexit','-protocol_whitelist','file,pipe',str(path)]))
+def main():
+    configure_environment()
+    entries = []
+    for key, entry in load_index(ROOT / "reports" / "library-index.json").items():
+        try:
+            path = playback_path(key, entry)
+        except (OSError, ValueError, RuntimeError):
+            print("Skipped an invalid library entry.")
+            continue
+        entries.append((path, entry))
+        audio, labels = entry["audio"], entry["metadata"]
+        print(redact_message(f"{len(entries)}. {labels['artist']} - {labels['title']} "
+                             f"({audio['bit_depth']}bit/{audio['sample_rate']/1000:g}kHz)"))
+    if not entries:
+        print("No validated tracks in the library yet.")
+        return 0
+    try:
+        choice = int(input("Choose a number to play locally (Enter cancels): ")) - 1
+    except (ValueError, EOFError, KeyboardInterrupt):
+        return 0
+    if not 0 <= choice < len(entries):
+        raise SystemExit("Invalid selection")
+    path, entry = entries[choice]
+    if digest(path) != entry["sha256"]:
+        raise SystemExit("Library file changed. Review it before playback.")
+    result = _run_media_tool("ffplay.exe", ["-hide_banner", "-loglevel", "error", "-nostats",
+                             "-autoexit", str(path)], timeout=None)
+    return result.returncode or int(bool(result.stderr.strip()))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ToolUnavailableError:
+        raise SystemExit("[retryable] tool_unavailable. Restore ffplay and file access, then retry.") from None
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"Playback stopped ({type(error).__name__}).") from None

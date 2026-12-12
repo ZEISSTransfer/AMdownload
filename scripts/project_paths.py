@@ -24,15 +24,21 @@ FFMPEG_BIN = ffmpeg_directory()
 
 def scoped(path: Path, base: Path, *, root: Path = ROOT) -> Path:
     """Resolve a path within a project directory, including through Windows junctions."""
-    if os.name == "nt" and any(":" in part or Path(part).is_reserved()
-                                for part in path.parts if part != path.anchor):
+    if ".." in path.parts or ".." in base.parts:
+        raise ValueError("Traversal is outside the intended file scope")
+    if os.name == "nt" and any(":" in part or Path(part).is_reserved() or part.endswith((" ", "."))
+                                or any(ord(c) < 32 or c in '<>"|?*' for c in part)
+                                for item in (path, base) for part in item.parts if part != item.anchor):
         raise ValueError("Windows devices and alternate data streams are outside the intended file scope")
     project = root.resolve()
     base = Path(os.path.abspath(base))
     relative = base.relative_to(Path(os.path.abspath(root)))
+    absolute = Path(os.path.abspath(path))
+    if not absolute.is_relative_to(base):
+        raise ValueError("File operation escaped the intended project directory")
     boundary = base.resolve()
-    resolved = path.resolve()
-    if boundary != project / relative or not resolved.is_relative_to(boundary):
+    resolved = absolute.resolve()
+    if boundary != project / relative or resolved != boundary / absolute.relative_to(base):
         raise ValueError("File operation escaped the intended project directory")
     if os.name == "nt" and any(":" in part for part in resolved.relative_to(boundary).parts):
         raise ValueError("Alternate data streams are outside the intended file scope")

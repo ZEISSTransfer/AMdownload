@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 
 import backend
 import library_index
-from project_paths import FFMPEG_BIN, ROOT, configure_environment, require_tools
+from project_paths import FFMPEG_BIN, ROOT, configure_environment, require_tools, scoped, scoped_files
 import validate_audio
 
 
@@ -142,12 +142,14 @@ def ffmpeg(root, *args):
 
 
 def make_audio(root, song_id, *, seconds=5, spec=STANDARD, frequency=440, codec="alac",
-               title=None, include_id=True):
+               title=None, include_id=True, relative_path=None):
     from mutagen.mp4 import MP4
 
     sample_rate, bit_depth = spec
     metadata = catalog_metadata(song_id)
-    path = root / "staging" / metadata["artist"] / metadata["album"] / f"{song_id}.m4a"
+    staging = root / "staging"
+    relative = relative_path or Path(metadata["artist"], metadata["album"], f"{song_id}.m4a")
+    path = scoped(staging / relative, staging, root=root)
     path.parent.mkdir(parents=True, exist_ok=True)
     if codec == "aac":
         encoding = ["-c:a", "aac", "-b:a", "256k"]
@@ -169,25 +171,29 @@ def make_audio(root, song_id, *, seconds=5, spec=STANDARD, frequency=440, codec=
     return path
 
 
-def add_rich_tags(root, path, *, title, artist, album):
+def add_rich_tags(root, path, *, title, artist, album, cover_suffix=".png", color="navy"):
     from mutagen.mp4 import MP4, MP4Cover
 
-    cover = path.with_name("cover.png")
-    ffmpeg(root, "-f", "lavfi", "-i", "color=c=navy:s=32x32", "-frames:v", "1", "-update", "1", str(cover))
+    path = scoped(path, root, root=root)
+    cover = scoped(path.with_name("cover" + cover_suffix), path.parent, root=root)
+    ffmpeg(root, "-f", "lavfi", "-i", f"color=c={color}:s=32x32", "-frames:v", "1", "-update", "1", str(cover))
+    cover_format = MP4Cover.FORMAT_JPEG if cover_suffix == ".jpg" else MP4Cover.FORMAT_PNG
     media = MP4(path)
     media.update({"©nam": [title], "©ART": [artist], "©alb": [album], "aART": ["Album Artist"],
                   "trkn": [(3, 9)], "disk": [(2, 2)], "©day": ["2018-11-07"], "purd": ["2018-11-06"],
                   "©gen": ["J-Pop"], "©wrt": ["作曲者"], "©pub": ["Fixture Records"], "cprt": ["© Fixture"],
                   "plID": [910000100], "atID": [910000500], "rtng": [2],
                   "----:com.apple.iTunes:ISRC": [b"JPABC1800001"], "----:com.apple.iTunes:BARCODE": [b"0043210123456"],
-                  "covr": [MP4Cover(cover.read_bytes(), imageformat=MP4Cover.FORMAT_PNG)],
+                  "covr": [MP4Cover(cover.read_bytes(), imageformat=cover_format)],
                   "©lyr": ["歌詞 · lyrics\nLine 2"]})
     media.save()
-    path.with_suffix(".lrc").write_text("[00:00.00]合成歌詞\n", encoding="utf-8")
+    lyrics = scoped(path.with_suffix(".lrc"), path.parent, root=root)
+    lyrics.write_text("[00:00.00]合成歌詞\n", encoding="utf-8")
     return cover
 
 
 def write_quality(root, path, song_id, spec):
+    path = scoped(path, root / "staging", root=root)
     duration = float(run(root, [str(FFMPEG_BIN / "ffprobe.exe"), "-v", "error",
                                "-protocol_whitelist", "file,pipe", "-select_streams", "a:0",
                                "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", str(path)]))
@@ -286,8 +292,8 @@ def verify_playback(root):
 def library_snapshot(root):
     library = root / "library"
     index = root / "reports" / "library-index.json"
-    return ({path.relative_to(library): sha256(path) for path in library.rglob("*") if path.is_file()},
-            index.read_bytes())
+    return ({path.relative_to(library): sha256(path) for path in scoped_files(library, "*", root=root)},
+            scoped(index, root / "reports", root=root).read_bytes())
 
 
 def verify_rejection(root, path, *, failed_checks=(), error_type=None, import_files=True):
@@ -393,8 +399,154 @@ def verify_overwrite_protection(root):
     require(library_snapshot(root) == before, "Checking the duplicate changed the original library or index.")
     record = verify_retention(root, path, "needs_review", "destination_exists")
     require(record["existing_library_path"] == str(original), "The existing library path was omitted.")
+    require_accepted(record, STANDARD_ID)
+    require(record["conflict_detail"] == "pcm_mismatch" and record["pcm_match"] is False
+            and len(record["pcm_sha256"]) == len(record["existing_pcm_sha256"]) == 64
+            and record["pcm_sha256"] != record["existing_pcm_sha256"], "The overwrite conflict lost its PCM evidence.")
     return {"exit_code": 1, "status": record["status"], "reason": record["reason"],
             "original_sha256": original_hash, "duplicate_sha256": duplicate_hash, "staged_file_retained": True}
+
+
+def staged_duplicate_pcm_cleanup(root):
+    from unittest.mock import patch
+
+    isolated = scoped(root / "staged-duplicate", root, root=root)
+    copy_scripts(isolated)
+    song_id = STANDARD_ID
+    path = make_audio(isolated, song_id, seconds=2)
+    quality = write_quality(isolated, path, song_id, STANDARD)
+    add_rich_tags(isolated, path, **catalog_metadata(song_id), cover_suffix=".jpg")
+    original = validate(isolated, path)
+    require_accepted(original, song_id)
+    original_path = scoped(Path(original["library_path"]), isolated / "library", root=isolated)
+    before = library_snapshot(isolated)
+
+    staging = isolated / "staging"
+    duplicate = scoped(staging / "Other Region" / path.name, staging, root=isolated)
+    duplicate.parent.mkdir()
+    shutil.copy2(original_path, duplicate)
+    cover = add_rich_tags(isolated, duplicate, title=quality["title"], artist="Alternate Artist", album="Alternate Album",
+                          cover_suffix=".jpg", color="maroon")
+    lrc = scoped(duplicate.with_suffix(".lrc"), staging, root=isolated)
+    ttml = scoped(duplicate.with_suffix(".ttml"), staging, root=isolated)
+    ttml.write_text("<tt/>", encoding="utf-8")
+    staged_hashes = {item: sha256(item) for item in (duplicate, lrc, ttml, cover)}
+    require(staged_hashes[duplicate] != original["sha256"] and staged_hashes[cover] != sha256(
+        original_path.with_name("cover.jpg")), "The duplicate needs distinct container and cover hashes.")
+    checked = validate(isolated, duplicate, import_files=False)
+    require_accepted(checked, song_id)
+    require(checked["status"] == "validated" and all(sha256(item) == value for item, value in staged_hashes.items())
+            and library_snapshot(isolated) == before, "Dry-run changed the staged duplicate or library.")
+
+    unlink = Path.unlink
+
+    def locked_lyrics(candidate, *args, **kwargs):
+        if candidate == lrc:
+            raise PermissionError("Synthetic lyric lock")
+        return unlink(candidate, *args, **kwargs)
+
+    with patch.object(Path, "unlink", locked_lyrics):
+        blocked = validate_audio.validate_staged_file(duplicate, root=isolated, quality_data=quality)
+    require(blocked["status"] == "retryable" and blocked["reason"] == "duplicate_cleanup_failed"
+            and blocked["retry_hint"] and blocked["retained_in_staging"]
+            and all(sha256(item) == value for item, value in staged_hashes.items()) and library_snapshot(isolated) == before,
+            "A cleanup failure lost the retryable audio or changed the library.")
+    for locked, removed in ((ttml, [lrc]), (duplicate, [lrc, ttml])):
+        def fail_after_lyrics(candidate, *args, **kwargs):
+            if candidate == locked:
+                raise PermissionError("Synthetic partial cleanup")
+            return unlink(candidate, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_after_lyrics):
+            partial = validate_audio.validate_staged_file(duplicate, root=isolated, quality_data=quality)
+        require(partial["status"] == "retryable" and partial["reason"] == "duplicate_cleanup_failed"
+                and not partial.get("duplicate_cleaned") and partial["duplicate_cleanup_files"] == list(map(str, removed))
+                and sha256(duplicate) == staged_hashes[duplicate] and library_snapshot(isolated) == before,
+                "Partial cleanup was reported as complete or lost the staged audio.")
+        if locked == ttml:
+            lrc.write_text("[00:00.00]合成歌詞\n", encoding="utf-8")
+    # Retry with both lyrics already gone, then exercise the complete CLI path again.
+    recovered = validate_audio.validate_staged_file(duplicate, root=isolated, quality_data=quality)
+    require(recovered["status"] == "already_in_library" and recovered["duplicate_cleanup_files"] == [str(duplicate)]
+            and "existing_entry" not in recovered and not duplicate.exists(), "Partial cleanup was not resumable.")
+    shutil.copy2(original_path, duplicate)
+    cover.unlink()
+    add_rich_tags(isolated, duplicate, title=quality["title"], artist="Alternate Artist", album="Alternate Album",
+                  cover_suffix=".jpg", color="maroon")
+    ttml.write_text("<tt/>", encoding="utf-8")
+    result = validate(isolated, duplicate)
+    require_accepted(result, song_id)
+    require(result["status"] == "already_in_library" and result["library_path"] == str(original_path)
+            and result["sha256"] == original["sha256"] and result["indexed"] and not result["imported"]
+            and result["duplicate_verified"] and result["duplicate_cleaned"] and not result["retained_in_staging"]
+            and result["pcm_verified"] and result["pcm_match"]
+            and result["pcm_sha256"] == result["existing_pcm_sha256"] and "existing_entry" not in result,
+            "The standalone import did not report a verified PCM duplicate.")
+    require(result["metadata"] == original["metadata"] and result["assets"] == original["assets"]
+            and result["tags"] == original["tags"] and result["staged_sha256"] != original["sha256"]
+            and result["existing_library_path"] == str(original_path) and result["existing_source"] is None,
+            "The standalone receipt describes the deleted staged file as the library artifact.")
+    require(set(result["duplicate_cleanup_files"]) == set(map(str, (duplicate, lrc, ttml)))
+            and not any(item.exists() for item in (duplicate, lrc, ttml))
+            and sha256(cover) == staged_hashes[cover] and library_snapshot(isolated) == before,
+            "Duplicate cleanup changed the library/index or removed a shared cover.")
+    return {"exit_code": 0, "dry_run_retained": True, "cleanup_retryable": True, "pcm_match": True}
+
+
+def different_tier_coexistence(root):
+    from unittest.mock import Mock
+
+    isolated = scoped(root / "different-tiers", root, root=root)
+    copy_scripts(isolated)
+    song_id = STANDARD_ID
+    path = make_audio(isolated, song_id, seconds=STANDARD_SECONDS)
+    write_quality(isolated, path, song_id, STANDARD)
+    standard = validate(isolated, path)
+    require_accepted(standard, song_id)
+    before, old_index = library_snapshot(isolated)
+
+    collision = make_audio(isolated, song_id, seconds=STANDARD_SECONDS, spec=HI_RES)
+    quality = write_quality(isolated, collision, song_id, HI_RES)
+    conflict = verify_retention(isolated, collision, "needs_review", "destination_exists")
+    require_accepted(conflict, song_id)
+    require(conflict["conflict_detail"] == "different_tier_path_conflict"
+            and conflict["existing_library_path"] == standard["library_path"], "Different tiers collided without review.")
+    staging = isolated / "staging"
+    alternate = scoped(staging / "High Resolution" / collision.name, staging, root=isolated)
+    alternate.parent.mkdir()
+    collision.rename(alternate)
+    high = validate(isolated, alternate)
+    require_accepted(high, song_id)
+
+    codec_id = "audio-alac-stereo-96000-24"
+    key = f"{song_id}::{codec_id}"
+    index = read_json(isolated / "reports" / "library-index.json")
+    stage0_keys = {"file", "sha256", "metadata", "audio", "validated_at_utc"}
+    require(set(index) == {song_id, key} and all(set(entry) == stage0_keys for entry in index.values())
+            and index[song_id] == json.loads(old_index)[song_id] and index[key]["file"] == high["library_path"]
+            and high["index_key"] == key and high["status"] == "imported"
+            and high["coexisting_library_tiers"] == [{"codec_id": "audio-alac-stereo-44100-16",
+                                                     "file": standard["library_path"], "audio": standard["actual"]}],
+            "The second tier did not preserve the Stage 0 entries or report coexistence.")
+    files, _ = library_snapshot(isolated)
+    require(len(files) == 2 and all(files[path] == digest for path, digest in before.items()),
+            "Coexistence modified the first tier.")
+    expected = quality["selected_alac"]
+    verify = Mock(side_effect=validate_audio.ToolUnavailableError("Synthetic missing probe"))
+    try:
+        library_index.find_verified_library_entry(index, song_id, expected, library_root=isolated / "library",
+                                                  digest_fn=sha256, verify_audio_fn=verify)
+    except validate_audio.ToolUnavailableError:
+        verify.assert_called_once_with(Path(high["library_path"]), song_id, expected)
+    else:
+        raise AssertionError("Composite lookup did not propagate verification failure")
+    run_script(isolated, "playback_check.py")
+    playback = read_json(isolated / "reports" / "independent-playback.json")
+    bare, composite = sorted(playback["checks"], key=lambda item: "index_key" in item)
+    require(playback["all_passed"] and bare["song_id"] == composite["song_id"] == song_id
+            and "index_key" not in bare and composite["index_key"] == key,
+            "Independent playback did not verify both tiers with the same song ID.")
+    return {"index_keys": [song_id, key], "playback_checks": len(playback["checks"]), "same_path_conflict": True}
 
 
 def verify_missing_quality(root):
@@ -602,9 +754,13 @@ def verify_unusual_atoms_and_scope(root):
             pass
         else:
             raise AssertionError("Recursive enumeration followed a foreign junction")
-        invalid.extend((junction / path.name, Path(str(dest) + ":stream")))
+        invalid.extend((junction / path.name, Path(str(dest) + ":stream"), library / "NUL.m4a",
+                        library / "CON.txt", library / "bad." / "song.m4a"))
+        inside = library / "inside-redirect"
+        _winapi.CreateJunction(str(dest.parent), str(inside))
+        invalid.append(inside / dest.name)
     for outside in invalid:
-        for inspect in (validate_audio.inspect_library_artifact,
+        for inspect in (validate_audio.inspect_library_artifact, validate_audio.pcm_sha256,
                         lambda p, root: validate_audio.inspect_sidecar_assets(p, library, root=root)):
             try:
                 inspect(outside, root=root)
@@ -634,6 +790,8 @@ def exercise(root, cases):
     case("title_mismatch", verify_mismatch, "900000006", ("title_matches_catalog",), title="Different Title")
     case("missing_song_id", verify_missing_id)
     case("same_path_overwrite_protection", verify_overwrite_protection)
+    case("staged_duplicate_pcm_cleanup", staged_duplicate_pcm_cleanup)
+    case("different_tier_coexistence", different_tier_coexistence)
     case("missing_quality", verify_missing_quality)
     case("missing_tool_retains_staged_file", verify_missing_tool)
     case("half_import_index_recovery", verify_half_import)

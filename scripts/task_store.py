@@ -94,12 +94,23 @@ def retry_command(root: Path, task_id: str) -> str:
     return f'"{root / "Start-AMdownload.cmd"}" --retry {task_id}'
 
 
+def missing_tracks(tracks: list[dict]) -> list[dict]:
+    fields = ("reason", "title", "artist", "disc_number", "track_number", "lookup_stage")
+    return report_safe([{"song_id": track["song_id"], "status": track["status"], "retryable": track["status"] == "retryable",
+             **{key: track[key] for key in fields if track.get(key) is not None}}
+            for track in tracks if track["status"] not in COMPLETE and track["status"] != "skipped"])
+
+
 def save_task_record(root: Path, task: dict) -> Path:
     task_error = task.get("task_error")
     counts = Counter(track["status"] for track in task["tracks"])
+    audio_total = len(task["tracks"]) - counts["skipped"]
+    completed = sum(counts[status] for status in COMPLETE)
     task["updated_at_utc"] = utc_now()
     task["summary"] = {"total": len(task["tracks"]), **counts,
-                       "retryable": counts["retryable"] or int(bool(task_error and task_error.get("retryable")))}
+                       "retryable": counts["retryable"] or int(bool(task_error and task_error.get("retryable"))),
+                       "audio_total": audio_total, "completed": completed, "missing": audio_total - completed}
+    task["missing_tracks"] = missing_tracks(task["tracks"])
     task["status"] = compute_task_status(task["tracks"], task_error=task_error)
     task["destination_folders"] = list(dict.fromkeys(str(path.parent) for path in destination_files(root, task)))
     if task["summary"]["retryable"]:

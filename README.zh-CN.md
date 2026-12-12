@@ -29,7 +29,7 @@
 
 **以下场景适合使用 AMdownload：**
 - 你在 **Windows（x64）** 上希望获取 **Apple Music 原生 ALAC 无损**，但不想为了下歌去折腾 WSL2、Docker Desktop 或手动寻找 APK 构建 `wrapper` 容器。
-- 你在意**实际规格、全曲验收与正式库安全**：希望核对实测 ALAC 规格、杜绝静默降级、完成全曲解码验收，且不覆盖正式曲库中的已有文件。首轮试用计划在同一条结果里交代地区和发行版本。
+- 你在意**实际规格、全曲验收与正式库安全**：希望核对实测 ALAC 规格、杜绝静默降级、完成全曲解码验收，且不覆盖正式曲库中的已有文件。每条逐曲回执都会清楚交代实测 ALAC 规格、发行版本、目录/账号地区来源，以及去重或专辑部分完成状态。
 
 **以下场景更建议直接使用其他成熟开源项目：**
 - 如果你主要需求是下载 **AAC、杜比全景声（Dolby Atmos）或 MV**，或者需要 **macOS / Linux / Docker** 跨平台支持以及现成的全功能图形化桌面端，推荐直接选用 [gamdl](https://github.com/glomatico/gamdl)、[wenfeng110402/AppleMusic-Downloader](https://github.com/wenfeng110402/AppleMusic-Downloader) 或 [Casper-Feehily/AppleMusic-Downloader-enhanced](https://github.com/Casper-Feehily/AppleMusic-Downloader-enhanced)（该增强版支持通过自建 `wrapper-v2` Docker 容器下载 ALAC）。
@@ -54,11 +54,14 @@
 flowchart LR
     A[Setup-AMdownload.ps1<br/>拉取并校验固定依赖] --> B[Login-AMdownload.cmd<br/>本地 QEMU 登录与 2FA]
     B --> C[Start-AMdownload.cmd<br/>单入口主链路]
-    C -->|严格 ALAC 至任务专属暂存| D[源规格核对 + ffprobe + 全曲解码]
+    C --> Q[源规格核对 + 曲库查询]
+    Q -->|曲目 ID 和实测 ALAC 档位核验通过| I
+    Q -->|严格 ALAC 至任务专属暂存| D[ffprobe + 全曲解码]
+    D -->|同档副本 PCM 核验一致| I
     D -->|全部校验通过| E[(library/ + library-index.json<br/>+ reports/tasks/&lt;task_id&gt;.json)]
     D -->|缺工具 / 源查询 / 写索引失败| F[(保留文件等待续验<br/>--retry &lt;task_id&gt;)]
     D -->|音频本身不合格| G[(quarantine/ 隔离区)]
-    D -->|路径或索引冲突| H[needs_review 待复核<br/>不覆盖正式库]
+    D -->|路径、PCM 或索引冲突| H[needs_review 待复核<br/>不覆盖正式库]
     E --> I[打开目标文件夹<br/>或 Play-Library.cmd]
 ```
 
@@ -67,7 +70,7 @@ flowchart LR
 ## 当前支持范围与已知限制
 
 - **支持系统**：Windows 10 / 11（x64）。
-- **订阅与地区**：当前版本面向拥有有效订阅的 **Apple Music 中国大陆区（`cn`）** 账号。
+- **订阅与地区**：运行时按登录账号实际地区处理并支持跨区分享链接（已完成离线回归）；当前实机验证面向 **Apple Music 中国大陆区（`cn`）** 有效订阅账号，非国区账号登录、重启恢复与入库仍待实机验证。
 - **音频规格**：当前默认采用严格 **ALAC** 策略（最高 24-bit / 192 kHz，关闭有损自动降级与自动修复），同时保存内嵌完整元数据、`.lrc` 歌词（含翻译与音译）及高分辨率 JPG 专辑封面。
 - **交互形态**：现已提供单入口命令行与交互主入口（`Start-AMdownload.cmd`），一次贴链接即串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、断点重试与打开目标目录；上游 TUI（`launch.py tui` / `Start-AMdownload.ps1 -Tui`）、独立 `Validate-And-Import.cmd` 与 `Play-Library.cmd` 保留用于诊断或旧暂存处理。正式库已有文件绝不覆盖。
 
@@ -127,11 +130,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 1. **首次登录或会话失效时**：双击 `Login-AMdownload.cmd`，在本地控制台按提示输入 Apple ID、密码及 6 位 2FA 验证码。登录完成后会自动核验账号会话状态。
 2. **单入口下载、验收并入库**：双击 `Start-AMdownload.cmd`（也可在命令行直接传入分享链接）：
    - 粘贴 Apple Music 单曲、专辑或歌单分享链接；程序自动核对源档位、按任务隔离目录（`staging/.tasks/<task_id>/`）下载严格 ALAC、完成 `ffprobe` 与 `ffmpeg` 全曲解码校验、移入 `library/` 并更新 `reports/library-index.json`，同时写入独立任务记录 `reports/tasks/<task_id>.json`。
-   - 新任务绝不扫描或改动旧任务遗留在 `staging/` 的文件。
+   - 每次提交只处理本任务的音频。汇总时可能会统计其他任务的暂存文件数。
+   - 曲目 ID 与实测 ALAC 档位一致且原文件通过核验时，跳过下载。原文件缺失时可以补下。首个档位以曲目 ID 为索引键，其他档位使用 `<song_id>::<codec_id>`，需分别存放。同档暂存副本通过验收且解码后的 PCM SHA-256 一致时，才清理其独占歌词和音频。PCM 不一致或路径冲突时，保留暂存文件待复核。
+   - 专辑部分完成时显示完成曲数，例如 `Completed 9/10 audio tracks`。重试只处理列为可重试的曲目。仅有 AAC 的曲目列为不可重试的缺曲。
+   - 整个任务结束重试后，再按目录处理共享封面。目录内还有音频、待补记的入库记录或待复核曲目时保留封面。其余目录中，有入库曲目时补齐曲库封面，保留已有封面。无新入库曲目但已清理同档副本时，可清理暂存封面。全部隔离时，封面留在暂存区。
    - 逐曲回执按可用信息显示艺人、歌名、专辑、版本和碟序曲序。音频规格在测量前标为 `source`（源档位），探测文件或核实已有索引后标为 `measured`（实测档位）。入库时记录文件标签、内嵌及附属封面与歌词状态、标签提示。命中已有成品时分别展示本次目录标签与原文件的标签、曲序和附件，保留原文件和索引。
    - 回执区分链接区、登录账号地区、实际查询目录区和已验证可用区。不能据此推断录音母带产地。返回语言标明依据，包括响应头、目录默认语言推断或未知。请求 `ja-JP` 而目录只列出 `ja` 时，无法仅凭这一点确认发生了语言回退。单曲查询失败时保留失败阶段、各区检查结果和已取得的目录预览。
    - 任务记录保留重试所需的标识，不保存分享链接或媒体网址。提交新链接时可用 `--language ja` 覆盖配置语言，重试沿用原请求。若重查结果与暂存时的标题或档位不一致，验收会暂停，等待恢复原始源规格报告。
-   - 完成后输入 `o` / `open`（或命令行加 `--open-folder`）即可在资源管理器中定位目标文件或文件夹。
+   - 输入 `o` / `open` 或在命令行加 `--open-folder`，即可在资源管理器中定位新入库或复用的文件，部分完成的专辑也可打开已完成曲目的目录。
    - 若遇到缺工具/工具异常退出、源查询临时失败、或移库后写索引/附属文件失败，程序会保留文件并给出可复制的重试命令（交互模式输入 `retry`，或运行 `Start-AMdownload.cmd --retry <task_id>`）；确认为损坏或非 ALAC 的文件会移入 `quarantine/` 隔离。
    - 输入 `exit` 退出；仅当本次窗口自己启动了后端时才会自动安全关停（复用已有后端时不会误停）。
 3. **本地播放与诊断入口**：可直接用 foobar2000、MusicBee 等第三方播放器打开目标文件夹，或双击 `Play-Library.cmd` 离线试听。`Validate-And-Import.cmd` 仍可用于独立暂存补验，`scripts/Start-AMdownload.ps1 -Tui`（或 `-Legacy`）可启动带日志脱敏的上游诊断界面。
@@ -160,11 +166,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 .\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
 ```
 
-- `scripts/verify_synthetic_library.py`：在 D 盘 `tmp/` 隔离目录验证两种 ALAC 规格入库、静音离线播放、坏文件隔离、覆盖冲突保留、缺工具/缺源参考可续验、移库后写索引失败恢复、附属文件失败汇报及 Stage 0 旧索引兼容。
-- `scripts/verify_stage1_pipeline.py`：端到端离线验证单入口编排（任务隔离、独立任务记录、专辑选择性重试、媒体工具异常退出识别、旧任务重放防覆盖新索引、跨进程文件锁、后端所有权保护、UTF-8 输出、Explorer 路径定位及上游适配器子进程测试）。
-- `scripts/verify_stage1_adapter.py`：使用 Mock HTTP 传输离线验证真实锁定上游适配器（多会话 `Decryptor` 回收、集合根 404 与续页 404 区分、规格上限排除、专辑异常隔离、诊断界面日志脱敏与 MV 写入隔离）。
+- `scripts/verify_synthetic_library.py`（20 项用例）在 D 盘 `tmp/` 隔离目录验证独立严格验收、PCM 副本清理、异档共存及静音播放、坏文件隔离、覆盖保护、断点补记和 Stage 0 五字段索引。
+- `scripts/verify_stage1_pipeline.py`（44 项顶层用例，含适配器子进程）离线验证独立回执、曲库成品核验和缺失补下、PCM 冲突、第二档位断点恢复、共享封面收尾、9/10 部分完成和选择性重试、资源管理器定位及路径/脱敏边界。
+- `scripts/verify_stage1_adapter.py`（10 项用例）通过模拟 HTTP 传输验证真实锁定上游适配器，包括目录查询和会话、同名暂存 AAC 或错误档位 ALAC 的识别、同任务未决暂存路径保护、专辑附属文件异常、跨区三例以及诊断界面的脱敏和文件范围。
 
-离线用例还覆盖 MP4 标签、旧索引只读检查、模拟非国区会话以及跨区语言与可用性。使用随附 Python 执行独立源规格查询时，`scripts/music_qa.py` 支持 `--storefront JP --language ja`，默认使用首个登录地区并优先使用配置语言。独立验收旧暂存文件时，`validate_audio.py` 需配合 `--fetch-quality` 使用这两个选项。已有任务的文件沿用任务设置。独立入库保留 Stage 0 的五字段索引和全部 14 项严格检查。
+跨区三例使用合成的 96 kHz/24-bit ALAC 和模拟目录响应完成离线回归。JP《光》和 US《Hikari》在下载前命中和暂存后核对 PCM 两种情况下，均复用同一份 CN 成品，各自生成独立回执。US《赤黑断龙》分别验证美区目录查无、国区不可用、限流、服务故障和超时。国区和非国区账号仍待实机验证。
+
+使用随附 Python 执行独立源规格查询时，`scripts/music_qa.py` 支持 `--storefront JP --language ja`，默认使用首个登录地区并优先使用配置语言。独立验收旧暂存文件时，`validate_audio.py` 需配合 `--fetch-quality` 使用这两个选项。已有任务的文件沿用任务设置。独立入库保留 Stage 0 的五字段索引和全部 14 项严格检查。
 
 `scripts/smoke_check.py` 记录后端就绪状态及加速模式，并核对下载器在已登录和未登录时报告的账号状态。`scripts/check_quarantine.py` 支持在全新的项目根目录中验证无效容器的隔离流程。
 
@@ -228,10 +236,11 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 
 AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
 
-- [ ] 在固定构建产物于 2027-02-05 到期前，**验证 `wrapper-lite` 的后备来源**。在此期间保留通过校验的缓存。完成无账号验证，包括在干净的 Windows 路径下运行初始化与自检，以及用合成音频验证空曲库的归档流程。
+- [ ] **跟进 `wrapper-lite` 后备来源**：在固定构建产物于 2027-02-05 到期前验证替代来源（在此期间保留通过校验的本地缓存）。
 - [x] **单入口主链路与容错（已完成离线验收）**：已在 `Start-AMdownload.cmd` 串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、独立任务记录、断点续验重试（缺工具/异常退出/源查询失败/移库后写索引或附属文件失败）、跨会话运行锁与目标文件夹定位，同时保留 `Play-Library.cmd` 与脱敏诊断 TUI；实机真号验证随 Stage 1 其余条目一并收口。
 - [x] **元数据、来源与跨区处理（已完成离线验收）**：回执与主流程曲库索引保存版本、曲序、文件标签、封面与歌词以及地区和语言依据。登录与目录查询使用账号实际地区。
-- [ ] **去重、专辑收尾与实机验收**：完成按 ID 和档位去重、同档副本 PCM 核对、异档共存与专辑共享封面收尾。国区单账号跨区三例回归，以及非国区账号登录、重启恢复和入库，仍待实机验证。
+- [x] **去重、专辑收尾与跨区三例回归（已完成离线验收）**：覆盖按 ID 和实测档位去重、暂存 AAC/错档防护、同档副本 PCM 核对与清理、异档共存、专辑延迟共享封面收尾、部分完成（9/10 缺曲与可重试拆分）以及跨区三例离线回归。
+- [ ] **实机账号验收**：完成国区单账号跨区三例实机回归，以及非国区账号登录、重启恢复与入库验证。
 - [ ] **收拢首次上手体验，面向首轮真实试用**：整理从 GitHub 克隆、环境准备、首次 2FA 登录到首曲验真入库与按情境排错的清晰引导，让熟悉 GitHub 的 Windows 用户能够独立跑通整套流程。
 
 *首轮试用后的备选方向（暂不预先堆叠）*：诸如面向不支持 ALAC 设备/随身播放器的真无损 FLAC 校验导出、本地既有无损曲库批量体检或极简图形入口等能力，将完全基于真实使用反馈再决定是否排期。

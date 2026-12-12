@@ -164,7 +164,7 @@ def redact_message(value) -> str:
         r"|\bbearer\s+\S+|eyJ[\w=-]+\.[\w=-]+\.[\w=-]*",
         "[redacted]", str(value))
     return re.sub(r"""(?i)(?:apple[ _-]?id|(?:apple[ _-]?)?account(?:[ _-]?(?:id|name))?|dsid|"""
-                  r"""password|passwd|token|authorization|credentials?|username|2fa|signature|email)"""
+                  r"""password|passwd|token|authorization|credentials?|username|2fa|signature|\bsig|cookie|secret|api[_-]?key|email)"""
                   r"""['"]?\s*[:=]\s*[^\r\n]+|[\w.%+-]+@[\w.-]+\.[a-z]{2,}(?::\S+)?""",
                   "[redacted]", message)
 
@@ -180,8 +180,10 @@ def report_safe(value):
     if isinstance(value, dict):
         return {redact_message(key): False if key == "signed_urls_saved" else report_safe(item)
                 for key, item in value.items()
-                if not re.fullmatch(r"(?i)(?:.*_)?(?:url|urls|token|password|authorization|apple_?id|"
-                                    r"dsid|account_?id|username|email|credentials?)", key) or key in ("input_url", "resolved_url")}
+                if not re.fullmatch(r"(?i)(?:.*[_-])?(?:urls?|token|password|passwd|authorization|apple_?id|"
+                                    r"dsid|account_?id|username|email|credentials?|sig|signature|cookies?|secret|api[_-]?key|"
+                                    r"(?:access|refresh|mediauser|developer|bearer)token)", key)
+                or key in ("input_url", "resolved_url")}
     if isinstance(value, (list, tuple)):
         return [report_safe(item) for item in value]
     return redact_message(value) if isinstance(value, str) else value
