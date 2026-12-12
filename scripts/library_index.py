@@ -1,13 +1,19 @@
 """Atomic stores for the flat library index and imports awaiting completion."""
 
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import stat
+import struct
 from typing import Any
 from uuid import uuid4
 
-from catalog_metadata import redact_message, report_safe, source_fields
+from catalog_metadata import (MAX_COVER_BYTES, cover_acquisition_fields, cover_source_fields, is_sha256,
+                              is_valid_cover_bytes, normalize_cover_format, normalize_cover_size, redact_message,
+                              report_safe, source_fields)
 from project_paths import scoped
 
 
@@ -84,7 +90,7 @@ def build_index_entry(destination: Path | str, sha256: str, metadata: dict, audi
                       validated_at_utc: str, *, codec_id: str | None = None,
                       task_id: str | None = None, source: dict | None = None,
                       tags: dict | None = None, assets: dict | None = None,
-                      tag_warnings: list | None = None) -> dict:
+                      tag_warnings: list | None = None, cover_source: dict | None = None) -> dict:
     entry = {"file": str(destination), "sha256": sha256,
              "metadata": {key: metadata[key] for key in ("title", "artist", "album")},
              "audio": audio, "validated_at_utc": validated_at_utc}
@@ -92,7 +98,9 @@ def build_index_entry(destination: Path | str, sha256: str, metadata: dict, audi
         entry.update((key, value) for key, value in (("codec_id", codec_id), ("task_id", task_id),
                                                     ("source", source_fields(source) if source else source),
                                                     ("tags", tags), ("assets", assets),
-                                                    ("tag_warnings", tag_warnings)) if value is not None)
+                                                    ("tag_warnings", tag_warnings),
+                                                    ("cover_source", cover_source_fields(cover_source)))
+                     if value is not None)
     return report_safe(entry)
 
 
@@ -218,6 +226,120 @@ def valid_entry(entry):
                     for k in ("title", "artist", "album"))
             and isinstance(entry.get("validated_at_utc"), str) and bool(entry["validated_at_utc"].strip())
             and isinstance(entry.get("sha256"), str) and bool(re.fullmatch("[0-9a-f]{64}", entry["sha256"])))
+
+
+def _regular_single_link_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def check_media_path(path, base, root):
+    """Check unresolved ancestors too. Some Windows reparse tags are not symlinks."""
+    if scoped(path, base, root=root) != path:
+        raise ValueError("Unexpected media redirect")
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (current == path and not _regular_single_link_file(info))):
+            raise ValueError("Unsafe media path")
+
+
+@contextmanager
+def _media_reader(path, base, root, limit=None):
+    check_media_path(path, base, root)
+    before = os.lstat(path)
+    if (not _regular_single_link_file(before) or not before.st_ino or before.st_size <= 0
+            or limit is not None and before.st_size > limit):
+        raise ValueError("Invalid media file")
+
+    def verify(info):
+        if (not _regular_single_link_file(info) or not os.path.samestat(before, info)
+                or (info.st_size, info.st_mtime_ns) != (before.st_size, before.st_mtime_ns)):
+            raise ValueError("Media changed while reading")
+
+    with path.open("rb") as stream:
+        verify(os.fstat(stream.fileno()))
+        verify(os.lstat(path))
+        yield stream, before.st_size
+        verify(os.fstat(stream.fileno()))
+        check_media_path(path, base, root)
+        verify(os.lstat(path))
+
+
+def read_cover_bytes(path, base, root):
+    """Single bounded read for both legacy sidecars and trusted artwork."""
+    with _media_reader(path, base, root, MAX_COVER_BYTES) as (stream, size):
+        data = stream.read(MAX_COVER_BYTES + 1)
+        if len(data) != size:
+            raise ValueError("Cover changed while reading")
+        return data
+
+
+def read_verified_cover_bytes(path: Path, library_root: Path, *, root: Path, expected_format: str,
+                              expected_sha256: str, expected_bytes: int | None = None) -> bytes | None:
+    if (not normalize_cover_format(expected_format) or not is_sha256(expected_sha256)
+            or (expected_bytes is not None and (type(expected_bytes) is not int
+                                                or not 0 < expected_bytes <= MAX_COVER_BYTES))):
+        return None
+    try:
+        data = read_cover_bytes(path, library_root, root)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if ((expected_bytes is None or len(data) == expected_bytes) and is_valid_cover_bytes(data, expected_format)
+            and hashlib.sha256(data).hexdigest() == expected_sha256):
+        return data
+    return None
+
+
+def find_verified_cover(index: dict, source_key_sha256: str, cover_format: str, cover_size: str, *,
+                        library_root: Path, root: Path | None = None) -> tuple[bytes, dict] | None:
+    from mutagen import MutagenError
+    from mutagen.mp4 import MP4, MP4Cover
+
+    cover_format, cover_size = normalize_cover_format(cover_format), normalize_cover_size(cover_size)
+    if not isinstance(index, dict) or not is_sha256(source_key_sha256) or not cover_format or not cover_size:
+        return None
+    root = library_root.parent if root is None else root
+    try:
+        library_root = scoped(library_root, library_root, root=root)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    image_format = MP4Cover.FORMAT_PNG if cover_format == "png" else MP4Cover.FORMAT_JPEG
+    for key in sorted(key for key in index if parse_index_key(key)[0]):
+        entry = index[key]
+        if not valid_entry(entry) or (source := cover_source_fields(entry.get("cover_source"))) is None:
+            continue
+        if (source["source_key_sha256"], source["format"], source["size"]) != (
+                source_key_sha256, cover_format, cover_size):
+            continue
+        try:
+            audio_path = scoped(Path(entry["file"]), library_root, root=root)
+            with _media_reader(audio_path, library_root, root) as (audio, _):
+                if hashlib.file_digest(audio, "sha256").hexdigest() != entry["sha256"]:
+                    continue
+                audio.seek(0)
+                tags = MP4(audio).tags or {}
+                if (list(map(str, tags.get("cnID", ()))) != [parse_index_key(key)[0]]
+                        or not any(isinstance(atom, MP4Cover) and atom.imageformat == image_format
+                                   and len(atom) == source["bytes"] and hashlib.sha256(atom).hexdigest() == source["sha256"]
+                                   for atom in tags.get("covr", ()))):
+                    continue
+            cover_path = scoped(audio_path.parent / source["file"], library_root, root=root)
+        except (OSError, ValueError, RuntimeError, TypeError, MutagenError, EOFError, IndexError, OverflowError, struct.error):
+            continue
+        data = read_verified_cover_bytes(cover_path, library_root, root=root, expected_format=cover_format,
+                                         expected_sha256=source["sha256"], expected_bytes=source["bytes"])
+        if data is not None:
+            meta = {**source, "origin": "library_reused", "reused_from": cover_path.relative_to(library_root).as_posix()}
+            meta = cover_acquisition_fields(meta)
+            return data, meta
+    return None
 
 
 def pending_index_path(root: Path) -> Path:

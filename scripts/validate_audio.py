@@ -1,12 +1,12 @@
 """Fully decode staged ALAC and import only files matching source QA."""
 
+from contextvars import ContextVar
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -15,7 +15,8 @@ from uuid import uuid4
 from mutagen import MutagenError
 from mutagen.mp4 import MP4, MP4Cover
 
-from catalog_metadata import (CatalogParser, default_language_for_regions, extract_edition_markers, format_edition,
+from catalog_metadata import (MAX_COVER_BYTES, CatalogParser, cover_acquisition_fields, cover_source_fields,
+                              default_language_for_regions, extract_edition_markers, format_edition, is_valid_cover_bytes,
                               normalize_region, redact_message, report_safe, safe_metadata_text, source_fields)
 import library_index
 from music_qa import audio_fields, catalog_fields, report_fields
@@ -163,6 +164,41 @@ def _mp4_tags(path: Path) -> dict:
 def _atoms(tags, key):
     values = tags.get(key) if tags is not None else None
     return values if isinstance(values, (list, tuple)) else ()
+
+
+def resolve_trusted_cover_source(destination: Path, tags: dict, cover_acquisition: dict | None, *,
+                                 root: Path) -> dict | None:
+    acquisition = cover_acquisition_fields(cover_acquisition)
+    if acquisition is None or _matching_cover_atom(tags, acquisition) is None:
+        return None
+    base = root / "library"
+    file = f"cover.{acquisition['format']}"
+    try:
+        library_index.check_media_path(destination, base, root)
+        if destination.suffix.lower() != ".m4a" or not destination.is_file():
+            return None
+        target = scoped(destination.parent / file, base, root=root)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if _verified_cover(target, base, root, acquisition) is not None:
+        return cover_source_fields({**acquisition, "file": file})
+    return None
+
+
+def _verified_cover(path, base, root, acquisition):
+    return library_index.read_verified_cover_bytes(path, base, root=root, expected_format=acquisition["format"],
+                                                   expected_sha256=acquisition["sha256"],
+                                                   expected_bytes=acquisition["bytes"])
+
+
+def _matching_cover_atom(tags, acquisition):
+    expected = MP4Cover.FORMAT_PNG if acquisition["format"] == "png" else MP4Cover.FORMAT_JPEG
+    for item in _atoms(tags, "covr"):
+        if (getattr(item, "imageformat", expected) == expected
+                and is_valid_cover_bytes(item, acquisition["format"]) and len(item) == acquisition["bytes"]
+                and hashlib.sha256(item).hexdigest() == acquisition["sha256"]):
+            return bytes(item)
+    return None
 
 
 def _song_id(tags: dict) -> str:
@@ -590,37 +626,64 @@ def _sidecars(path: Path, destination: Path, *, include_cover: bool, root: Path)
     return sidecars
 
 
-def _copy_no_replace(source: Path, target: Path, base: Path, root: Path) -> None:
+def _copy_no_replace(source: Path, target: Path, base: Path, root: Path, *, data: bytes | None = None) -> None:
     source = scoped(source, root / "staging", root=root)
     target = scoped(target, base, root=root)
     temporary = scoped(target.with_name(f".{target.name}.{uuid4().hex}.tmp"), base, root=root)
+    if data is None:
+        data = library_index.read_cover_bytes(source, root / "staging", root)
+    if not 0 < len(data) <= MAX_COVER_BYTES:
+        raise ValueError("Invalid cover size")
+    stream = temporary.open("xb")
     try:
-        shutil.copy2(source, temporary)
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        library_index.check_media_path(temporary, base, root)
+        scoped(target, base, root=root)
         _move_no_replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def _transfer_plan(sidecars: list[dict], base: Path, root: Path, *, required=False) -> dict:
-    result = {"lyrics_moved": [], "covers_copied": [], "pending_sidecars": [], "errors": []}
+def _transfer_plan(sidecars: list[dict], base: Path, root: Path, *, required=False,
+                   cover_acquisition=None, embedded_tags=None) -> dict:
+    result = {"lyrics_moved": [], "covers_copied": [], "covers_preserved": [], "pending_sidecars": [], "errors": []}
     for sidecar in sidecars:
         try:
             source = scoped(Path(sidecar["source"]), root / "staging", root=root)
             target = scoped(Path(sidecar["target"]), base, root=root)
             if source != Path(sidecar["source"]) or target != Path(sidecar["target"]):
                 raise ValueError("Sidecar redirects are unsafe")
-            if target.is_file() or (not required and not source.is_file()):
-                continue
-            if not source.is_file():
-                raise FileNotFoundError("Journaled sidecar is missing")
             moving = sidecar["action"] == "move"
+            if not moving and cover_acquisition and target.name.lower() != f"cover.{cover_acquisition['format']}":
+                # A different format can belong to a sibling still awaiting import.
+                continue
+            if target.is_file():
+                if not moving:
+                    result["covers_preserved"].append(str(target))
+                continue
+            if not source.is_file() and (moving or not cover_acquisition):
+                if not required:
+                    continue
+                raise FileNotFoundError("Journaled sidecar is missing")
             try:
                 if moving:
                     _move_no_replace(source, target)
+                elif cover_acquisition:
+                    # The shared sidecar may have been overwritten (or removed).
+                    # Only copy the bytes this audio actually embeds.
+                    data = _matching_cover_atom(embedded_tags, cover_acquisition)
+                    if data is None:
+                        raise ValueError("Staged cover does not match this track")
+                    _copy_no_replace(source, target, base, root, data=data)
                 else:
                     _copy_no_replace(source, target, base, root)
             except FileExistsError:
-                if target.is_file():  # Another track may share the same cover.
+                if scoped(target, base, root=root) == target and target.is_file():
+                    if not moving:
+                        result["covers_preserved"].append(str(target))
                     continue
                 raise
             if not target.is_file():
@@ -632,10 +695,18 @@ def _transfer_plan(sidecars: list[dict], base: Path, root: Path, *, required=Fal
     return result
 
 
-def transfer_sidecars(staged_audio_path: Path, destination_audio_path: Path, base: Path, *, root: Path = ROOT) -> dict:
+_transfer_context = ContextVar("transfer_context", default=None)
+
+
+def transfer_sidecars(staged_audio_path: Path, destination_audio_path: Path, base: Path, *, root: Path = ROOT,
+                      cover_acquisition=None, embedded_tags=None) -> dict:
     staged = scoped(staged_audio_path, root / "staging", root=root)
     destination = scoped(destination_audio_path, base, root=root)
-    return _transfer_plan(_sidecars(staged, destination, include_cover=True, root=root), base, root)
+    context = _transfer_context.get()
+    if context and context[:2] == (staged, destination):
+        cover_acquisition, embedded_tags = context[2:]
+    return _transfer_plan(_sidecars(staged, destination, include_cover=True, root=root), base, root,
+                          cover_acquisition=cover_acquisition_fields(cover_acquisition), embedded_tags=embedded_tags)
 
 
 def move_audio(path: Path, base: Path, *, root: Path = ROOT) -> Path:
@@ -686,7 +757,8 @@ def _pending_entry(pending):
                                            pending["audio"], pending["validated_at_utc"],
                                            codec_id=pending.get("codec_id"), task_id=pending.get("task_id"),
                                            source=pending.get("source"), tags=pending.get("tags"),
-                                           assets=pending.get("assets"), tag_warnings=pending.get("tag_warnings"))
+                                           assets=pending.get("assets"), tag_warnings=pending.get("tag_warnings"),
+                                           cover_source=pending.get("cover_source"))
 
 
 def _refresh_artifact(pending, destination, root):
@@ -713,6 +785,34 @@ def _index_conflict(record, existing):
                   indexed=False, existing_library_path=existing)
     record.pop("retry_hint", None)
     return record
+
+
+def _recovered_cover_copies(pending, staged, destination, acquisition, known, root):
+    """Verify a cover left between the no-replace copy and its journal write."""
+    recovered = set()
+    for file, before in (pending.get("cover_targets_before") or {}).items():
+        if before is not False or Path(file) in known:
+            continue
+        try:
+            target = scoped(Path(file), root / "library", root=root)
+            if (target.parent != destination.parent or target.stem.lower() != "cover"
+                    or target.suffix.lower() not in _COVER_EXTENSIONS or not target.is_file()):
+                continue
+            if acquisition:
+                if target.name.lower() != f"cover.{acquisition['format']}":
+                    continue
+                verified = _verified_cover(target, root / "library", root, acquisition) is not None
+            else:
+                # Legacy copies have no acquisition digest. Match the staged
+                # sibling for attribution without creating a trusted binding.
+                source = scoped(staged.with_name(target.name), root / "staging", root=root)
+                verified = (library_index.read_cover_bytes(source, root / "staging", root)
+                            == library_index.read_cover_bytes(target, root / "library", root))
+            if verified:
+                recovered.add(target)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return recovered
 
 
 def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sidecar_transfer,
@@ -742,16 +842,30 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
             elif current != pending.get("prior_index_entry") or (current is None and key in index):
                 # Replaying an already upgraded legacy journal is a no-op only
                 # when *all* fields of the reconstructed entry still match.
-                refreshed = _refresh_artifact(pending, destination, root)
-                prepared = _pending_entry({**pending, **refreshed})
-                if current != prepared:
+                legacy = not {"tags", "assets", "tag_warnings", "cover_acquisition", "cover_source"} & pending.keys()
+                if (not legacy or current is None
+                        or current != _pending_entry({**pending, **_refresh_artifact(pending, destination, root)})):
                     return _index_conflict(record, current.get("file") if isinstance(current, dict) else None)
                 pending["prior_index_entry"] = record["prior_index_entry"] = current
                 pending["index_written"] = record["indexed"] = True
     except (OSError, ValueError, RuntimeError) as error:
         _retry_import(record, "index_pending", "index_read_failed", error)
         return record
+    acquisition = cover_acquisition_fields(pending.get("cover_acquisition"))
+    embedded_tags = None
     try:
+        cover_options = {}
+        if acquisition is not None:
+            embedded_tags = _mp4_tags(destination)
+            cover_options = {"cover_acquisition": acquisition, "embedded_tags": embedded_tags}
+        if recovering and acquisition is not None:
+            cover = staged.with_name(f"cover.{acquisition['format']}")
+            cover_target = destination.with_name(cover.name)
+            snapshot = pending.get("cover_targets_before") or {}
+            expected_cover = any(Path(file) == cover_target for file in snapshot)
+            if (expected_cover and not os.path.lexists(cover_target) and not cover.is_file() and plan is None):
+                plan = _sidecars(staged, destination, include_cover=False, root=root)
+                plan = [item for item in plan if Path(item["source"]).is_file()]
         if plan is not None:
             for item in plan:
                 source, target = Path(item["source"]), Path(item["target"])
@@ -762,20 +876,54 @@ def _finish_import(record: dict, pending: dict, *, root: Path, index_writer, sid
                                     and source.suffix.lower() in _COVER_EXTENSIONS
                                     and target.name == source.name))):
                     raise ValueError("Invalid journaled sidecar")
-            sidecars = _transfer_plan(plan, base, root, required=True)
+            if recovering and acquisition is not None:
+                # A completed copy can disappear while another obligation
+                # keeps the import pending. Recheck this track's own artwork.
+                planned = {Path(item["target"]) for item in plan}
+                if ((cover.is_file() or expected_cover) and cover_target not in planned
+                        and not os.path.lexists(cover_target)):
+                    plan = [*plan, {"source": str(cover), "target": str(cover_target), "action": "copy"}]
+            sidecars = _transfer_plan(plan, base, root, required=True, **cover_options)
+        elif sidecar_transfer is not None:
+            # Legacy callbacks accept only root. Preserve the binding when they
+            # delegate to transfer_sidecars, without retrying a partial transfer.
+            token = _transfer_context.set((staged, destination, acquisition, embedded_tags))
+            try:
+                sidecars = sidecar_transfer(staged, destination, base, root=root)
+            finally:
+                _transfer_context.reset(token)
         else:
-            sidecars = (sidecar_transfer or transfer_sidecars)(staged, destination, base, root=root)
+            sidecars = transfer_sidecars(staged, destination, base, root=root, **cover_options)
     except (OSError, ValueError, RuntimeError) as error:
-        sidecars = {"lyrics_moved": [], "covers_copied": [], "pending_sidecars": plan,
+        sidecars = {"lyrics_moved": [], "covers_copied": [], "covers_preserved": [], "pending_sidecars": plan,
                     "errors": [{"source": str(staged), "target": str(destination),
                                 "error_type": type(error).__name__}]}
 
+    copied = {Path(file) for file in pending.get("covers_copied") or ()}
+    preserved = {Path(file) for file in pending.get("covers_preserved") or ()}
+    copied.update(map(Path, sidecars.get("covers_copied", ())))
+    if recovering:
+        copied.update(_recovered_cover_copies(pending, staged, destination, acquisition, copied | preserved, root))
+    preserved.update(map(Path, sidecars.get("covers_preserved", ())))
+    history = {"covers_copied": sorted(map(str, copied)), "covers_preserved": sorted(map(str, preserved - copied))}
+    sidecars.update(history)
+    record.update(history)
+    pending.update(history)
+    if "cover_targets_before" in pending:
+        record["cover_targets_before"] = pending["cover_targets_before"]
     record.update(sidecars=sidecars, sidecar_errors=sidecars["errors"], pending_sidecars=sidecars["pending_sidecars"])
     pending["pending_sidecars"] = sidecars["pending_sidecars"]
     try:
         refreshed = _refresh_artifact(pending, destination, root)
         record.update(refreshed)
         pending.update(refreshed)
+        cover_source = resolve_trusted_cover_source(destination, embedded_tags, acquisition, root=root)
+        for item in (record, pending):
+            for key, value in (("cover_acquisition", acquisition), ("cover_source", cover_source)):
+                if value is None:
+                    item.pop(key, None)
+                else:
+                    item[key] = value
         library_index.record_pending_index(root, pending)
         if checkpoint is not None:
             checkpoint(record)
@@ -886,13 +1034,16 @@ def _destination_conflict_detail(destination, index, song_id, other_tiers, root)
 def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN,
                             task_id: str | None = None,
                             source_info: dict | None = None, index_writer=None, sidecar_transfer=None,
-                            checkpoint=None) -> dict:
+                            checkpoint=None, cover_acquisition=None) -> dict:
     root = root.resolve()
     path = scoped(path, root / "staging", root=root)
     base = root / "library"
     destination = scoped(base / _staged_relative(path, root), base, root=root)
     if any(redact_message(value) != str(value) for value in (path, destination)):
         raise ValidationErrorBase("Rename the sensitive file path before import", reason="private_file_path")
+    acquisition = cover_acquisition_fields(cover_acquisition)
+    if acquisition is not None:
+        record["cover_acquisition"] = acquisition
     index = library_index.load_index(_index_path(root))
     song_id, expected = record["song_id"], record["expected"]
     match_info = inspect_existing_library_match(index, song_id, expected, root=root, ffmpeg_bin=ffmpeg_bin,
@@ -935,7 +1086,14 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, ffmp
                "library_path": str(destination), "sha256": record["sha256"], "metadata": record["metadata"],
                "audio": record["actual"], "validated_at_utc": record["checked_at_utc"], "codec_id": codec_id,
                "tags": record.get("tags"), "tag_expectations": record.get("tag_expectations"),
-               "task_id": task_id, "source": source_info, "pending_sidecars": None, "index_written": False}
+               "task_id": task_id, "source": source_info, "pending_sidecars": None, "index_written": False,
+               "covers_copied": [], "covers_preserved": [],
+               "cover_targets_before": {str(destination.with_name(cover.name)):
+                                        os.path.lexists(destination.with_name(cover.name))
+                                        for cover in _covers(path.parent, root)
+                                        if not acquisition or cover.name.lower() == f"cover.{acquisition['format']}"}}
+    if acquisition is not None:
+        pending["cover_acquisition"] = acquisition
     pending.update((key, record[key]) for key in ("replaced_missing_library_path", "coexisting_library_tiers")
                    if key in record)
     # The recovery information survives termination immediately after the rename.
@@ -947,6 +1105,7 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, ffmp
         raise
 
     record.update(library_path=str(destination), destination=str(destination), audio_moved=True,
+                  cover_targets_before=pending["cover_targets_before"], covers_copied=[], covers_preserved=[],
                   indexed=False, audio=pending["audio"], validated_at_utc=pending["validated_at_utc"],
                   source=source_info, codec_id=codec_id, index_key=index_key, prior_index_entry=prior)
     try:
@@ -959,6 +1118,10 @@ def import_validated_record(path: Path, record: dict, *, root: Path = ROOT, ffmp
         record.update(status="needs_review", stage="complete", imported=False, reason="post_move_hash_mismatch")
         return record
     _retry_import(record, "index_pending", "index_pending")
+    if checkpoint is not None and pending["cover_targets_before"]:
+        # The task can recover independently if the primary journal is lost
+        # immediately after publishing a sidecar.
+        checkpoint(record)
     return _finish_import(record, pending, root=root, index_writer=index_writer,
                           sidecar_transfer=sidecar_transfer, checkpoint=checkpoint)
 
@@ -971,6 +1134,9 @@ def recover_pending_import(pending: dict, *, root: Path = ROOT, index_writer=Non
               "library_path": str(destination), "audio_moved": True, "passed": True,
               "indexed": bool(pending.get("index_written")), "actual": pending["audio"],
               "checked_at_utc": pending["validated_at_utc"], "signed_urls_saved": False}
+    # Only the prepared comparison needs the previous binding. Failure reports
+    # must never assert that a missing or changed file is still trusted.
+    record.pop("cover_source", None)
     _retry_import(record, "index_pending", "index_pending")
     try:
         record["sha256_after_move"] = digest(destination)
@@ -1020,20 +1186,22 @@ def lookup_failure_fields(error):
 def validate_staged_file(path: Path, *, root: Path = ROOT, ffmpeg_bin: Path = FFMPEG_BIN,
                          quality_data=None, quality_path=None, import_files=True,
                          task_id=None, source_info=None, index_writer=None, sidecar_transfer=None,
-                         checkpoint=None) -> dict:
+                         checkpoint=None, cover_acquisition=None) -> dict:
     path = scoped(path, root / "staging", root=root)
     if path.suffix.lower() != ".m4a":
         raise ValueError("Expected a staged M4A file")
     record = {}
     try:
         record = check(path, quality_data=quality_data, quality_path=quality_path, root=root, ffmpeg_bin=ffmpeg_bin)
+        if acquisition := cover_acquisition_fields(cover_acquisition):
+            record["cover_acquisition"] = acquisition
         if not record["passed"]:
             record["failed_checks"] = [key for key, passed in record["checks"].items() if not passed]
             raise FileDefectError("The staged file failed one or more validation checks")
         if import_files:
             return import_validated_record(path, record, root=root, ffmpeg_bin=ffmpeg_bin, task_id=task_id, source_info=source_info,
                                            index_writer=index_writer, sidecar_transfer=sidecar_transfer,
-                                           checkpoint=checkpoint)
+                                           checkpoint=checkpoint, cover_acquisition=acquisition)
         record["status"] = "validated"
     except ValidationErrorBase as error:
         failure = failure_record(path, error)

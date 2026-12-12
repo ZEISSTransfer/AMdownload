@@ -4,19 +4,25 @@ import argparse
 import asyncio
 from contextlib import redirect_stdout
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+import zlib
+
+from mutagen.mp4 import MP4, MP4Cover
 
 sys.dont_write_bytecode = True
 
 import backend
+import catalog_metadata as metadata_helpers
 from catalog_metadata import (build_source_info, default_language_for_regions, extract_edition_markers, normalize_regions,
                               resolve_catalog_language, storefront_languages, validate_language_tag)
 import library_index
@@ -26,14 +32,17 @@ from pipeline import format_task_summary, open_destination_folders, parse_apple_
 from pipeline_source import UnsupportedLinkError, _redirect_response
 from project_paths import FFMPEG_BIN, require_tools, scoped
 from workspace_lock import LockBusyError, workspace_lock
-from task_store import ActiveInstanceError, RunLock, load_task_record, task_record_path
+from task_store import ActiveInstanceError, RunLock, create_task_record, load_task_record, task_record_path
 import validate_audio as validation
 from verify_synthetic_library import (HI_RES, STANDARD, STANDARD_ID, add_rich_tags, cleanup_work_dir, copy_scripts,
-                                     create_work_dir, library_snapshot, make_audio, read_json, require, require_accepted,
+                                     create_work_dir, ffmpeg, library_snapshot, make_audio, read_json, require, require_accepted,
                                      require_backend_stopped, run, run_script, seed_legacy_index, sha256, write_quality)
 
 SONG = "910000001"
 ALBUM = "910000100"
+STAGE1_INDEX_KEYS = {"file", "sha256", "metadata", "audio", "validated_at_utc", "codec_id", "task_id",
+                     "source", "tags", "assets", "tag_warnings"}
+COVER_TEMPLATE = "https://is1-ssl.mzstatic.com/image/fixture/{w}x{h}bb.jpg?variant=1"
 
 
 def url(song_id=SONG):
@@ -91,6 +100,7 @@ class FakeSession:
         self.closed = False
         self.target_tracks = None
         self.download_status = "done"
+        self.cover_acquisitions = {}
         self.extras = None
         self.regions = ["cn"] if regions is None else regions
 
@@ -138,8 +148,9 @@ class FakeSession:
         if self.extras:
             self.extras(path)
         if self.download_status == "retryable":
-            return DownloadOutcome(False, path, "retryable", "download_transient_failed")
-        return DownloadOutcome(True, path)
+            return DownloadOutcome(False, path, "retryable", "download_transient_failed",
+                                   cover_acquisition=self.cover_acquisitions.get(song_id))
+        return DownloadOutcome(True, path, cover_acquisition=self.cover_acquisitions.get(song_id))
 
     def close(self):
         self.closed = True
@@ -327,8 +338,7 @@ def cross_region_import_with_rich_metadata(root):
     validation_report = read_json(Path(track["validation_report_path"]))
     persisted = load_task_record(root, task["task_id"])
     require(task["status"] == "imported" and persisted == task and validation_report["metadata"] == metadata
-            and set(index) == {"file", "sha256", "metadata", "audio", "validated_at_utc",
-                               "codec_id", "task_id", "source", "tags", "assets", "tag_warnings"}
+            and set(index) == STAGE1_INDEX_KEYS
             and index["metadata"] == metadata and len(validation_report["checks"]) == 14,
             "Cross-region labels did not validate or the rich index changed its Stage 0 fields.")
     for field in ("source", "tags", "assets", "tag_warnings"):
@@ -803,8 +813,7 @@ def adversarial_index_and_staging(root):
     path = scoped(Path(accepted["library_path"]), root / "library", root=root)
     index_path = scoped(root / "reports" / "library-index.json", root / "reports", root=root)
     original = read_json(index_path)[SONG]
-    require(set(original) == {"file", "sha256", "metadata", "audio", "validated_at_utc", "codec_id", "task_id",
-                              "tags", "assets", "tag_warnings", "source"}, "Stage 1 entry shape changed.")
+    require(set(original) == STAGE1_INDEX_KEYS, "A Stage 1 entry without an acquisition changed shape.")
     codec = tier["codec_id"]
     composite = f"{SONG}::{codec}"
     wrong_codec = "audio-alac-stereo-96000-24"
@@ -1955,6 +1964,578 @@ def redirect_and_folder_boundaries(root):
     return {"rejected_redirect_before_request": True, "task_id_scoped": True, "explorer_paths_scoped": True}
 
 
+def cover_key_and_image_structure(root):
+    key = metadata_helpers.cover_source_key
+    resolve = metadata_helpers.resolve_cover_target
+    size = "5000x5000"
+    expected = hashlib.sha256(json.dumps(
+        ["amdownload-cover-v1", "https", "is-ssl.mzstatic.com", None, "/image/fixture/5000x5000bb.jpg",
+         "variant=1", "jpg", size], separators=(",", ":")).encode()).hexdigest()
+    variants = (
+        ("K01", COVER_TEMPLATE.upper().replace("/IMAGE/FIXTURE/", "/image/fixture/")
+         .replace("{W}X{H}BB.JPG?VARIANT", "{w}x{h}bb.jpg?variant"), "JPG", "5000X5000", True),
+        ("K02", COVER_TEMPLATE.replace("is1-", "is203-"), "jpg", size, True),
+        ("K03", COVER_TEMPLATE.replace("is1-ssl.", "is23."), "jpg", size, False),
+        ("K04", COVER_TEMPLATE.replace("is1-ssl.", "a1."), "jpg", size, False),
+        ("K05", COVER_TEMPLATE.replace("mzstatic.com", "mzstatic.com.invalid"), "jpg", size, False),
+        ("K06", COVER_TEMPLATE.replace(".com/", ".com:443/") + "#fragment", "jpg", size, True),
+        ("K07", COVER_TEMPLATE.replace(".com/", ".com:8443/"), "jpg", size, False),
+        ("K08", COVER_TEMPLATE.replace("/fixture/", "/different/"), "jpg", size, False),
+        ("K09", COVER_TEMPLATE.replace("variant=1", "variant=2"), "jpg", size, False),
+        ("K10", COVER_TEMPLATE, "png", size, False),
+        ("K11", COVER_TEMPLATE, "jpg", "1x20000", False),
+    )
+    for label, address, cover_format, dimensions, equivalent in variants:
+        actual = key(address, cover_format, dimensions)
+        require(actual is not None and (actual == expected) == equivalent, f"{label} derived the wrong key.")
+    query = COVER_TEMPLATE.replace("variant=1", "a=%2F&b=2&a=1")
+    require(key(query, "jpg", size) != key(query.replace("a=%2F&b=2", "b=2&a=%2F"), "jpg", size)
+            and resolve(query + "#anchor", "jpg", size)["query"] == "a=%2F&b=2&a=1"
+            and "#" not in resolve(query + "#anchor", "jpg", size)["target_url"], "K12 rewrote the target query.")
+    require(key(COVER_TEMPLATE.replace("is1-ssl", "is1"), "jpg", size)
+            == key(COVER_TEMPLATE.replace("is1-ssl", "is99"), "jpg", size), "K13 missed plain CDN shards.")
+    for addr in (None, True, "", " " + COVER_TEMPLATE, COVER_TEMPLATE + " ", COVER_TEMPLATE + "\n",
+                 COVER_TEMPLATE.replace("https:", "http:"), "https:///fixture", "https://user:pass@host.invalid/a",
+                 "https://@host.invalid/a", "https://bad_host.invalid/a", "https://-bad.invalid/a",
+                 "https://host.invalid:/a", "https://host.invalid:65536/a", "https://host.invalid:0/a",
+                 "https://[2001:db8::1]extra/a", COVER_TEMPLATE.replace("/fixture/", "\\fixture/"),
+                 COVER_TEMPLATE.replace("bb.jpg", "bbZjpg"), COVER_TEMPLATE.replace("{w}", "{width}")):
+        require(key(addr, "jpg", size) is None, "K14 accepted an ambiguous or invalid cover address.")
+    for cover_format in (None, True, [], {}, ".jpg", "", "webp", "heic", "avif"):
+        require(metadata_helpers.normalize_cover_format(cover_format) is None, "K15 accepted an invalid extension.")
+    for dimensions in (None, True, [], {}, "", "0001x1", "0x1", "1x20001", "20001x1", "1x1\n",
+                       "１x1", "1x١", "1×1", "1 x1"):
+        require(key(COVER_TEMPLATE, "jpg", dimensions) is None, "K15 accepted invalid cover dimensions.")
+
+    mixed = COVER_TEMPLATE.replace("{w}x{h}bb.jpg", "{W}X{H}BB.JPG")
+    require(key(mixed, "JPG", size) == expected and key(COVER_TEMPLATE.replace("is1-", "is-"), "jpg", size) != expected
+            and resolve(mixed + "&ref=bb.jpg", "png", size)["target_url"].endswith("5000x5000bb.png?variant=1&ref=bb.jpg")
+            and not key(COVER_TEMPLATE.replace("{w}", "%7Bw%7D"), "jpg", size), "K16 confused paths, queries or host families.")
+    jpg = cover_fixture_bytes(root, "navy")
+    png = cover_fixture_bytes(root, "red", "png")
+    valid = metadata_helpers.is_valid_cover_bytes
+    forged_jpeg = b"\xff\xd8\xffjunk\xff\xd9"
+    png_signature, png_iend = metadata_helpers.PNG_SIGNATURE, metadata_helpers.PNG_IEND
+
+    def chunk(name, body):
+        return struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body))
+
+    def header(width, height):
+        return chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+
+    idat = chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    for label, body, fmt, strict, is_valid in (
+            ("I01", jpg, "JPG", True, True), ("I02", bytearray(jpg), "jpeg", True, True),
+            ("I03", png, "PNG", True, True), ("I04", "<html>", "jpg", False, False),
+            ("I05", b"", "jpg", True, False), ("I06", jpg[:-2], "jpg", True, False),
+            ("I07", jpg + b"x", "jpg", True, False), ("I08", png, "jpg", False, False),
+            ("I09", forged_jpeg, "jpg", True, False), ("I09 relaxed", forged_jpeg, "jpg", False, True),
+            ("I15", b"\xff\xd8\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9", "jpg", True, False),
+            ("I16", png_signature + header(1, 1) + chunk(b"IDAT", b"") + png_iend, "png", False, False),
+            ("I10", b"\xff\xd8\xff\xe0\x00\xffjunk\xff\xd9", "jpg", True, False),
+            ("I11", png[:-1], "png", False, False), ("I11 trailing", png + b"x", "png", False, False),
+            ("I12", png_signature + header(1, 1) + idat[:-1] + bytes([idat[-1] ^ 1]) + png_iend, "png", False, False),
+            ("I12 boundary", png_signature + header(1, 1) + b"\x7f\xff\xff\xff" + idat[4:] + png_iend, "png", False, False),
+            ("I13", png_signature + header(1, 1) + png_iend, "png", False, False),
+            ("I13 order", png_signature + idat + header(1, 1) + png_iend, "png", False, False),
+            ("I14", png_signature + header(0, 1) + idat + png_iend, "png", False, False),
+            ("I14 area", png_signature + header(20000, 20000) + idat + png_iend, "png", False, False)):
+        require(valid(body, fmt, strict_structure=strict) is is_valid, f"{label} misclassified image bytes.")
+    with patch.object(metadata_helpers, "MAX_COVER_BYTES", len(jpg) - 1):
+        require(not valid(jpg, "jpg", strict_structure=True), "I05 accepted an over-limit image.")
+    return {"key_cases": 16, "image_cases": 16}
+
+
+def cover_fixture_bytes(root, color, suffix="jpg"):
+    path = root / "tmp" / f"image-{color}.{suffix}"
+    ffmpeg(root, "-f", "lavfi", "-i", f"color=c={color}:s=32x32", "-frames:v", "1", "-update", "1", str(path))
+    return path.read_bytes()
+
+
+def cover_acquisition(data, cover_format="jpg", template=COVER_TEMPLATE):
+    return {"origin": "network", "source_key_sha256": metadata_helpers.cover_source_key(template, cover_format, "5000x5000"),
+            "format": cover_format, "size": "5000x5000", "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def embed_cover(path, data, cover_format="jpg"):
+    media = MP4(path)
+    image_format = MP4Cover.FORMAT_PNG if cover_format == "png" else MP4Cover.FORMAT_JPEG
+    media["covr"] = [MP4Cover(data, imageformat=image_format)]
+    media.save()
+
+
+def cover_whitelists_and_reports(root):
+    source_fields = metadata_helpers.cover_source_fields
+    acquisition_fields = metadata_helpers.cover_acquisition_fields
+    data = cover_fixture_bytes(root, "navy")
+    acquisition = cover_acquisition(data)
+    source = source_fields({**acquisition, "file": "cover.jpg"})
+    private = {"coverUrl": COVER_TEMPLATE, "artwork_url": COVER_TEMPLATE, "source-url": COVER_TEMPLATE,
+               "targetURL": COVER_TEMPLATE, "artworkURLTemplate": COVER_TEMPLATE}
+    require(set(source) == {"file", "format", "size", "source_key_sha256", "sha256", "bytes"}
+            and source_fields({**source, **private, "format": "JPG", "size": "5000X5000"}) == source,
+            "S01 failed to whitelist or normalize a binding.")
+    require(acquisition_fields({**acquisition, **private, "file": "cover.jpg"}) == acquisition,
+            "S02 failed to whitelist an acquisition.")
+    for field in ("source_key_sha256", "format", "size", "sha256", "bytes"):
+        require(source_fields({k: v for k, v in source.items() if k != field}) is None
+                and acquisition_fields({k: v for k, v in acquisition.items() if k != field}) is None,
+                "S03 accepted a missing field.")
+    for field, value in (("source_key_sha256", "F" * 64), ("sha256", "0" * 63), ("bytes", True),
+                         ("bytes", 0), ("bytes", 1.0), ("bytes", metadata_helpers.MAX_COVER_BYTES + 1),
+                         ("format", "gif"), ("size", "01x1")):
+        require(source_fields({**source, field: value}) is None and acquisition_fields({**acquisition, field: value}) is None,
+                "S04 accepted a malformed field.")
+    for file in (None, [], "cover.jpeg", "cover.JPG", "cover.jpg:stream", "../cover.jpg", r"folder\cover.jpg"):
+        require(source_fields({**source, "file": file}) is None, "S05 accepted an invalid cover filename.")
+    require(acquisition_fields({**acquisition, "origin": ["network"]}) is None
+            and acquisition_fields({k: v for k, v in acquisition.items() if k != "origin"}) is None,
+            "S06 accepted an invalid acquisition origin.")
+    for path in ("D:cover.jpg", r"\\server\cover.jpg", "/cover.jpg", r"\cover.jpg", "folder/../cover.jpg",
+                 "1", "Artist/cover.png", "./cover.jpg", "Album/cover.jpg?private",
+                 "http://private.invalid/cover.jpg", "token=secret/cover.jpg", "user@example.org/cover.jpg", "x\ncover.jpg"):
+        require(acquisition_fields({**acquisition, "reused_from": path}) == acquisition,
+                "S07 retained an unsafe source path.")
+    relative = "Artist/Album/cover.jpg"
+    require(acquisition_fields({**acquisition, "reused_from": relative})["reused_from"] == relative,
+            "S08 rejected a safe source path.")
+    path_keys = {r"D:\fixture\url-dir\artwork_url": False, "D:/fixture/url-dir/cover.jpg": True}
+    safe = metadata_helpers.report_safe({"nested": [{**private, "exception": "public ://hidden.invalid/cover"}],
+                                        "expected": path_keys, "input_url": COVER_TEMPLATE,
+                                        "resolved_url": COVER_TEMPLATE, "url_type": "song", "signed_urls_saved": True})
+    require(safe == {"nested": [{"exception": "public [redacted]"}], "expected": path_keys,
+                     "input_url": "[redacted]", "resolved_url": "[redacted]", "url_type": "song",
+                     "signed_urls_saved": False}, "S09 stripped schema or kept a URL field.")
+
+    session = FakeSession(root)
+    fixture = session.fixture()
+    embed_cover(fixture, data)
+    session.extras = lambda staged: staged.with_name("cover.jpg").write_bytes(data)
+    session.cover_acquisitions[SONG] = {**acquisition, **private, "reused_from": COVER_TEMPLATE}
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(url())
+    track, = task["tracks"]
+    index = read_json(root / "reports" / "library-index.json")[SONG]
+    report = read_json(Path(track["validation_report_path"]))
+    require(task["status"] == "imported" and set(index) == STAGE1_INDEX_KEYS | {"cover_source"}
+            and source == index["cover_source"] == track["cover_source"] == report["cover_source"]
+            and track["cover_acquisition"] == report["cover_acquisition"] == acquisition
+            and set(library_index.build_index_entry(index["file"], index["sha256"], index["metadata"],
+                                                   index["audio"], index["validated_at_utc"], cover_source=source))
+            == {"file", "sha256", "metadata", "audio", "validated_at_utc"}, "S10 changed the public index shape.")
+    for persisted in (Path(track["validation_report_path"]), task_record_path(root, task["task_id"]),
+                      root / "reports" / "library-index.json"):
+        content = persisted.read_text(encoding="utf-8")
+        require("://" not in content and not any(f'"{name}"' in content for name in private),
+                "S10 wrote sensitive cover provenance.")
+    safe = metadata_helpers.report_safe({"cover_acquisition": {**acquisition, "path": "private", "input_url": "secret"},
+                                        "cover_source": {**source, "url_type": "secret"}, "art/coverUrl": "secret"})
+    require(safe == {"cover_source": source, "cover_acquisition": acquisition}, "S11 leaked nested cover fields.")
+    return {"privacy_cases": 11, "stage0_index_fields": 5, "stage1_bound_index_fields": 12}
+
+
+def cover_import_journal_recovery(root):
+    jpg = cover_fixture_bytes(root, "navy")
+    acquired = cover_acquisition(jpg)
+    copy = validation._copy_no_replace
+    move = validation._move_no_replace
+
+    def interrupted_copy(*args, **kwargs):
+        copy(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    def locked_lyrics(source, target):
+        if source.suffix == ".lrc":
+            raise PermissionError("Synthetic lyrics lock")
+        move(source, target)
+
+    for scenario in ("index-write", "sidecar-write", "copy-window", "index-acknowledgement", "missing-both"):
+        case = root / scenario
+        case.mkdir()
+        session = FakeSession(case)
+        fixture = session.fixture(seconds=1)
+        embed_cover(fixture, jpg)
+        session.cover_acquisitions[SONG] = acquired
+
+        def extras(staged):
+            staged.with_name("cover.jpg").write_bytes(jpg)
+            if scenario == "sidecar-write":
+                staged.with_suffix(".lrc").write_text("Synthetic lyrics", encoding="utf-8")
+
+        session.extras = extras
+        with runner(case, session, index_writer=fail_index if scenario == "index-write" else None) as pipeline:
+            if scenario == "sidecar-write":
+                with patch.object(validation, "_move_no_replace", side_effect=locked_lyrics):
+                    task = pipeline.submit_url(url())
+                require(task["tracks"][0]["stage"] == "sidecar_pending", "R01 did not journal the sidecar retry.")
+            elif scenario == "index-write":
+                task = pipeline.submit_url(url())
+                require(task["tracks"][0]["stage"] == "index_pending", "R02 did not journal the index retry.")
+            else:
+                failure = (patch.object(validation, "_copy_no_replace", side_effect=interrupted_copy)
+                           if scenario in ("copy-window", "missing-both") else
+                           patch.object(library_index, "clear_pending_index", side_effect=KeyboardInterrupt))
+                with failure:
+                    try:
+                        pipeline.submit_url(url())
+                    except KeyboardInterrupt:
+                        pass
+                    else:
+                        raise AssertionError("R03 did not interrupt the requested journal window.")
+        pending = library_index.find_pending_index(case, song_id=SONG)
+        path = Path(pending["destination"])
+        cover = path.with_name("cover.jpg")
+        staged = Path(pending["staged_path"]).with_name("cover.jpg")
+        require(pending["cover_targets_before"] == {str(cover): False} and pending["cover_acquisition"] == acquired
+                and cover.read_bytes() == jpg and staged.is_file(), "R04 lost the original acquisition or target snapshot.")
+        saved = load_task_record(case, pending["task_id"])
+        if scenario in ("copy-window", "missing-both"):
+            require(pending["covers_copied"] == [] and "cover_source" not in pending,
+                    "R05 failed to interrupt before the first cover journal write.")
+            require(saved["tracks"][0]["cover_targets_before"] == pending["cover_targets_before"]
+                    and saved["tracks"][0]["stage"] == "index_pending", "R24 missed the task copy checkpoint.")
+            if scenario == "copy-window":
+                library_index.clear_pending_index(case, path)
+        else:
+            require(pending["covers_copied"] == [str(cover)] and pending["covers_preserved"] == []
+                    and pending["cover_source"]["sha256"] == acquired["sha256"],
+                    "R06 lost the prepared binding or copied paths.")
+        if scenario == "index-write":
+            # Exercise the task checkpoint as a second recovery source.
+            library_index.clear_pending_index(case, path)
+            cover.unlink()
+            staged.write_bytes(b"Another track replaced the shared cover before retry")
+        if scenario == "index-acknowledgement":
+            cover.write_bytes(b"User cover at time of the retry")
+        if scenario == "missing-both":
+            staged.unlink()
+            cover.unlink()
+        original_cover = (cover.read_bytes(), cover.stat().st_mtime_ns) if cover.exists() else None
+        with runner(case) as pipeline:
+            complete = pipeline.retry_task(saved["task_id"])
+            again = pipeline.retry_task(saved["task_id"])
+        track, = complete["tracks"]
+        entry = read_json(case / "reports" / "library-index.json")[SONG]
+        report = read_json(Path(track["validation_report_path"]))
+        if scenario == "missing-both":
+            require(track["status"] == "imported" and track["covers_copied"] == [str(cover)]
+                    and cover.read_bytes() == jpg and track["cover_source"] == report["cover_source"] == entry["cover_source"]
+                    and not library_index.load_pending_index(case) and not again.get("cover_finalization"),
+                    "R22 did not restore a missing journaled cover from the matching atom.")
+            continue
+        require(track["status"] == "imported" and track["covers_copied"] == [str(cover)]
+                and track["covers_preserved"] == [] and report["covers_copied"] == track["covers_copied"]
+                and complete["cover_finalization"] == again["cover_finalization"]
+                == [{"file": str(staged), "action": "archived_to_library"}]
+                and (cover.read_bytes() == jpg if original_cover is None else
+                     original_cover == (cover.read_bytes(), cover.stat().st_mtime_ns))
+                and not library_index.load_pending_index(case), "R07 lost cumulative copy history or replayed a write.")
+        require(all(("cover_source" in item) == (scenario != "index-acknowledgement")
+                    for item in (track, entry, report)), "R08 kept an obsolete binding after index acknowledgement.")
+    return {"journal_paths": 5, "recovery_cases": 10}
+
+
+def cover_recovery_after_shared_staging(root):
+    jpg_a, jpg_b = (cover_fixture_bytes(root, color) for color in ("navy", "red"))
+    second = "910000002"
+    session = FakeSession(root)
+    for song_id, data in ((SONG, jpg_a), (second, jpg_b)):
+        fixture = session.fixture(song_id, seconds=1, relative_path=Path("Shared Album", song_id + ".m4a"))
+        embed_cover(fixture, data)
+        session.cover_acquisitions[song_id] = cover_acquisition(data, template=COVER_TEMPLATE.replace("fixture", song_id))
+    session.target_tracks = [TrackSpec(song_id, "cn") for song_id in (SONG, second)]
+    session.download_status = "retryable"
+
+    def leave_staged(path):
+        path.with_name("cover.jpg").write_bytes(jpg_a if path.stem == SONG else jpg_b)
+
+    session.extras = leave_staged
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/cn/album/{ALBUM}")
+    first, last = task["tracks"]
+    staged_cover = Path(first["staged_path"]).with_name("cover.jpg")
+    require(staged_cover.read_bytes() == jpg_b and first["stage"] == last["stage"] == "staged_pending_validation"
+            and first["cover_acquisition"] == session.cover_acquisitions[SONG],
+            "R09 did not preserve a checkpoint for the track with replaced staging artwork.")
+    with runner(root) as pipeline:
+        restored = pipeline.retry_task(task["task_id"])
+    first, last = restored["tracks"]
+    target = Path(first["library_path"]).with_name("cover.jpg")
+    entries = read_json(root / "reports" / "library-index.json")
+    require(restored["status"] == "imported" and target.read_bytes() == jpg_a
+            and first["covers_copied"] == last["covers_preserved"] == [str(target)]
+            and entries[SONG]["cover_source"]["sha256"] == first["cover_acquisition"]["sha256"]
+            and "cover_source" not in entries[second] and "cover_source" not in last
+            and bytes(MP4(last["library_path"])["covr"][0]) == jpg_b,
+            "R10 archived the sibling's artwork or gave it the wrong binding.")
+    untouched = root / "library" / "Separate" / "cover.jpg"
+    untouched.parent.mkdir()
+    staged_cover.parent.mkdir(parents=True)
+    staged_cover.write_bytes(jpg_b)
+    result = validation._transfer_plan([{"source": str(staged_cover), "target": str(untouched), "action": "copy"}],
+                                       root / "library", root, cover_acquisition=first["cover_acquisition"],
+                                       embedded_tags={"covr": [jpg_b]})
+    require(result["pending_sidecars"] and not untouched.exists(), "R11 archived a mismatched sidecar without a matching atom.")
+
+    def concurrent_copy(source, target, base, root, **kwargs):
+        target.write_bytes(b"Existing library artwork from another writer")
+        raise FileExistsError
+
+    with patch.object(validation, "_copy_no_replace", side_effect=concurrent_copy):
+        result = validation._transfer_plan([{"source": str(staged_cover), "target": str(untouched), "action": "copy"}],
+                                           root / "library", root)
+    require(result["covers_preserved"] == [str(untouched)] and result["covers_copied"] == [] and not result["errors"],
+            "R11 marked a concurrent cover creation as its own copy.")
+
+    lost = root / "lost-stage"
+    lost.mkdir()
+    session = FakeSession(lost)
+    session.fixture(seconds=1)
+    session.cover_acquisitions[SONG] = cover_acquisition(jpg_a)
+    session.download_status = "retryable"
+    with runner(lost, session) as pipeline:
+        task = pipeline.submit_url(url())
+        track, = task["tracks"]
+        Path(track["staged_path"]).unlink()
+        track.update(cover_source={**track["cover_acquisition"], "file": "cover.jpg"},
+                     covers_copied=[str(untouched)], covers_preserved=[str(untouched)])
+        cli.task_store.save_task_record(lost, task)
+        session.qualities[SONG] = validation.QualityReferenceError("Synthetic retry lookup failure")
+        task = pipeline.retry_task(task["task_id"])
+    track, = task["tracks"]
+    require(track["stage"] == "download_pending" and not {"cover_acquisition", "cover_source",
+            "covers_copied", "covers_preserved"} & track.keys(), "R11 retained cover state for a lost staged audio file.")
+    return {"recovery_cases": 3}
+
+
+def delayed_cover_refresh_and_finalization_journal(root):
+    jpg = cover_fixture_bytes(root, "navy")
+    png = cover_fixture_bytes(root, "red", "png")
+    session = FakeSession(root)
+    second = "910000002"
+    relative = Path("Shared Album")
+    for song_id in (SONG, second):
+        fixture = session.fixture(song_id, seconds=1, relative_path=relative / (song_id + ".m4a"),
+                                  truncated=song_id == second)
+        if song_id == SONG:
+            embed_cover(fixture, jpg)
+    session.cover_acquisitions[SONG] = cover_acquisition(jpg)
+    session.target_tracks = [TrackSpec(song_id, "cn") for song_id in (SONG, second)]
+    lib_jpg = root / "library" / relative / "cover.jpg"
+    lib_jpg.parent.mkdir(parents=True)
+    lib_jpg.write_bytes(jpg)
+
+    def extras(staged):
+        staged.with_name("cover.jpg").write_bytes(jpg)
+        if staged.stem == second:
+            session.download_status = "retryable"
+
+    session.extras = extras
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(f"https://music.apple.com/cn/album/{ALBUM}")
+    first, last = task["tracks"]
+    receipt_path = Path(first["validation_report_path"])
+    original = read_json(receipt_path)
+    require(first["covers_preserved"] == [str(lib_jpg)] and original["cover_source"]["sha256"] == sha256(lib_jpg),
+            "R12 did not bind the matching pre-existing cover.")
+    lib_jpg.write_bytes(b"User-replaced artwork")
+    stage_jpg = Path(last["staged_path"]).with_name("cover.jpg")
+    stage_png = stage_jpg.with_suffix(".png")
+    stage_png.write_bytes(png)
+    with runner(root, index_writer=fail_index) as pipeline:
+        failure = pipeline.retry_task(task["task_id"])
+    lib_png = lib_jpg.with_suffix(".png")
+    require(failure["cover_finalization_error"] == "PermissionError" and stage_jpg.exists() and stage_png.exists()
+            and failure["tracks"][0]["covers_copied"] == [str(lib_png)] and lib_png.read_bytes() == png,
+            "R13 lost the deferred copy when the late index refresh failed.")
+
+    unlink = Path.unlink
+
+    def interrupt_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == stage_jpg:
+            raise KeyboardInterrupt
+
+    with runner(root) as pipeline, patch.object(Path, "unlink", interrupt_unlink):
+        try:
+            pipeline.retry_task(task["task_id"])
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("R14 did not interrupt after unlink.")
+    task = load_task_record(root, task["task_id"])
+    require(task["_pending_cover_finalization"] == {"file": str(stage_jpg), "action": "kept_existing_library_cover"}
+            and not stage_jpg.exists() and stage_png.exists(), "R14 did not durably prepare the unlink.")
+    with runner(root) as pipeline:
+        finished = pipeline.retry_task(task["task_id"])
+        replayed = pipeline.retry_task(task["task_id"])
+    first = finished["tracks"][0]
+    report = read_json(receipt_path)
+    entry = read_json(root / "reports" / "library-index.json")[SONG]
+    require("_pending_cover_finalization" not in finished and finished["cover_finalization"] == replayed["cover_finalization"]
+            == [{"file": str(stage_jpg), "action": "kept_existing_library_cover"},
+                {"file": str(stage_png), "action": "archived_to_library"}]
+            and not stage_png.exists() and lib_jpg.read_bytes() == b"User-replaced artwork",
+            "R15 did not finish each cover exactly once with its own action.")
+    require(report["checks"] == original["checks"] and report["assets_refreshed_after_import"] and
+            report["assets"] == entry["assets"] == first["assets"] and report["tag_warnings"] == entry["tag_warnings"]
+            and all("cover_source" not in item for item in (report, entry, first)),
+            "R16 left a stale binding or lost the original validation checks.")
+
+    stage_png.parent.mkdir(parents=True)
+    stage_png.write_bytes(png)
+    foreign = root / "library" / "Other Album" / "other.m4a"
+    foreign.parent.mkdir()
+    shutil.copy2(first["library_path"], foreign)
+    index = {SONG: entry, second: {**entry, "file": str(foreign)}}
+    library_index.save_index(root / "reports" / "library-index.json", index)
+    ambiguous = [first, {**first, "song_id": second, "index_key": second, "library_path": str(foreign)}]
+    with runner(root) as pipeline:
+        try:
+            pipeline._finalize_covers_in_folder({**finished, "cover_finalization": []}, stage_png.parent, ambiguous)
+        except ValueError as error:
+            require("unique library directory" in str(error), "R17 failed before checking the conflicting directories.")
+        else:
+            raise AssertionError("R17 accepted ambiguous library ownership.")
+    require(stage_png.is_file() and not foreign.with_name("cover.png").exists(), "R17 copied across library directories.")
+    return {"recovery_cases": 6}
+
+
+def cover_multiformat_copy_replay(root):
+    images = [cover_fixture_bytes(root, "navy"), cover_fixture_bytes(root, "red"),
+              cover_fixture_bytes(root, "green", "png")]
+    session = FakeSession(root)
+    ids = (SONG, "910000002", "910000003")
+    session.target_tracks = [TrackSpec(song, "cn") for song in ids]
+    for song, data, fmt in zip(ids, images, ("jpg", "jpg", "png")):
+        audio = session.fixture(song, seconds=1, relative_path=Path("Url Album", song + ".m4a"))
+        embed_cover(audio, data, fmt)
+        session.cover_acquisitions[song] = cover_acquisition(data, fmt, COVER_TEMPLATE.replace("fixture", song))
+
+    def defer_transfer(staged, destination, base, *, root):
+        # Old callback signature and response schema. Artwork arrives after validation.
+        return {"lyrics_moved": [], "covers_copied": [], "pending_sidecars": [], "errors": []}
+
+    def stage(path):
+        path.with_name("cover.jpg").write_bytes(images[1])
+        path.with_name("cover.png").write_bytes(images[2])
+
+    session.extras = stage
+    copy = validation._copy_no_replace
+
+    def stop_after_rename(*args, **kwargs):
+        copy(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with runner(root, session, sidecar_transfer=defer_transfer) as pipeline:
+        with patch.object(validation, "_copy_no_replace", side_effect=stop_after_rename):
+            try:
+                pipeline.submit_url(f"https://music.apple.com/cn/album/{ALBUM}")
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("R18 missed the deferred copy window.")
+    staged = session.staged[SONG]
+    task_id = staged.parents[1].name
+    task = load_task_record(root, task_id)
+    first, second, third = task["tracks"]
+    jpg = Path(first["library_path"]).with_name("cover.jpg")
+    png = jpg.with_suffix(".png")
+    require(second["_pending_cover_copy"]["file"] == str(jpg) and jpg.read_bytes() == images[1]
+            and not png.exists() and first["cover_targets_before"] == {str(jpg): False}
+            and third["cover_targets_before"] == {str(png): False}, "R18 persisted the wrong owner or target.")
+    staged.with_name("cover.jpg").unlink()
+    with runner(root) as pipeline:
+        done = pipeline.retry_task()
+        again = pipeline.retry_task(task_id)
+    first, second, third = done["tracks"]
+    require(first["covers_copied"] == [] and "cover_source" not in first and second["covers_copied"] == [str(jpg)]
+            and third["covers_copied"] == [str(png)] and png.read_bytes() == images[2]
+            and len(done["cover_finalization"]) == 2 and done["cover_finalization"] == again["cover_finalization"]
+            and all(item["action"] == "archived_to_library" for item in done["cover_finalization"]),
+            "R19 lost attribution after a late copy or claimed the wrong format.")
+    for track in done["tracks"]:
+        report = read_json(Path(track["validation_report_path"]))
+        require(report["covers_copied"] == report["sidecars"]["covers_copied"] == track["covers_copied"]
+                and report.get("cover_source") == track.get("cover_source") and "_pending_cover_copy" not in track,
+                "R20 failed to refresh the receipt history.")
+    staged.parent.mkdir(parents=True)
+    staged.with_name("cover.jpg").write_bytes(images[2])
+    jpg.unlink()
+    with runner(root) as pipeline:
+        replaced = pipeline.retry_task(task_id)
+        require(replaced.get("cover_finalization_error") and staged.with_name("cover.jpg").is_file(),
+                "R23 removed a new file at a previously finalized path.")
+        done.pop("cover_finalization")
+        cli.task_store.save_task_record(root, done)
+        ambiguous = pipeline.retry_task(task_id)
+    require(ambiguous.get("cover_finalization_error") and not jpg.exists() and staged.with_name("cover.jpg").is_file(),
+            "R21 silently archived unidentifiable artwork.")
+    return {"recovery_cases": 5}
+
+
+def empty_task_staging_pruning(root):
+    session = FakeSession(root)
+    session.fixture(seconds=1, relative_path=Path("Disc 1", "Album", "test.m4a"))
+    with runner(root, session) as pipeline:
+        task = pipeline.submit_url(url())
+    tasks_root = root / "staging" / ".tasks"
+    require(task["status"] == "imported" and tasks_root.is_dir() and not (tasks_root / task["task_id"]).exists(),
+            "E01 kept an empty no-cover task workspace.")
+
+    for label, status in (("E02", "not_found"), ("E03", "no_alac"), ("E04", "already_in_library"),
+                          ("E05", "failed"), ("E06", "needs_review"), ("E07", "imported"),
+                          ("E08", "imported"), ("E09", "imported")):
+        task = create_task_record(root)
+        task.update(stage="complete", tracks=[{"song_id": SONG, "status": status, "stage": "complete"}])
+        staging = tasks_root / task["task_id"]
+        nested = staging / "Empty Disc" / "Tracks"
+        nested.mkdir(parents=True)
+        outside = root / "outside"
+        if label == "E07":
+            for name in (".hidden", "last.part", "copy.tmp", "unknown.file"):
+                (nested / name).touch()
+        if label == "E08":
+            library_index.record_pending_index(root, {"staged_path": str(nested / "pending.m4a"),
+                                                      "destination": str(root / "library" / "pending.m4a")})
+        if label == "E09":
+            outside.mkdir()
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(nested / "junction"))
+            else:
+                (nested / "junction").symlink_to(outside, target_is_directory=True)
+        with runner(root) as pipeline:
+            pipeline._finish_attempt(task, open_folder=False)
+        require(staging.exists() == (label in {"E06", "E07", "E08", "E09"}) and tasks_root.is_dir(),
+                f"{label} pruned the wrong staging tree.")
+        if label == "E07":
+            require(len(list(nested.iterdir())) == 4, "E07 removed unrecognized files.")
+        if label == "E08":
+            library_index.clear_pending_index(root, root / "library" / "pending.m4a")
+        if label == "E09":
+            require(outside.is_dir(), "E09 followed the reparse point.")
+            if os.name == "nt":
+                (nested / "junction").rmdir()
+            else:
+                (nested / "junction").unlink()
+    for flag in ("pending_sidecars", "retained_in_staging", "_pending_cover_copy", "retryable"):
+        task = create_task_record(root)
+        track = {"song_id": SONG, "status": "imported", "stage": "complete"}
+        if flag == "retryable":
+            track["status"] = flag
+        else:
+            track[flag] = True
+        task.update(stage="complete", tracks=[track])
+        nested = tasks_root / task["task_id"] / "Disc" / "Album"
+        nested.mkdir(parents=True)
+        with runner(root) as pipeline:
+            pipeline._finish_attempt(task, open_folder=False)
+        require(nested.is_dir(), f"E10 pruned a task with {flag}.")
+    return {"staging_cases": 10}
+
+
 CASES = (single_track_full_flow_and_open_folder, task_b_does_not_scan_leftover_task_a,
          repeated_submission_independent_records, storefront_language_and_edition_rules, non_cn_account_pipeline,
          cross_region_import_with_rich_metadata, legacy_cross_region_already_in_library,
@@ -1972,7 +2553,9 @@ CASES = (single_track_full_flow_and_open_folder, task_b_does_not_scan_leftover_t
          replay_requires_unchanged_index, standalone_task_ownership, standalone_quality_storefront_and_language,
          abnormal_media_exits, invalid_quality_is_retryable,
          unexpected_adapter_error_is_per_track, cross_process_lock_and_crash, supervisor_identity_guard,
-         redirected_unicode_cli)
+         redirected_unicode_cli, cover_key_and_image_structure, cover_whitelists_and_reports,
+         cover_import_journal_recovery, cover_recovery_after_shared_staging, delayed_cover_refresh_and_finalization_journal,
+         cover_multiformat_copy_replay, empty_task_staging_pruning)
 
 
 def main(args):
@@ -1990,7 +2573,8 @@ def main(args):
             try:
                 report["cases"][case.__name__] = {"passed": True, **case(root)}
             except Exception as error:
-                report["cases"][case.__name__] = {"passed": False, "error": f"{type(error).__name__}: {error}"}
+                detail = metadata_helpers.redact_message(error)
+                report["cases"][case.__name__] = {"passed": False, "error": f"{type(error).__name__}: {detail}"}
         require_backend_stopped(work_dir)
         require("music_runtime" not in sys.modules and "src.api" not in sys.modules, "An offline run loaded upstream.")
         require(not any(name == "src" or name.startswith("src.") for name in sys.modules),
@@ -2003,7 +2587,7 @@ def main(args):
                                                       and boundary["temp_removed"], "cases": boundary["cases"]}
         report["all_passed"] = all(case["passed"] for case in report["cases"].values())
     except (Exception, KeyboardInterrupt) as error:
-        report["error"] = f"{type(error).__name__}: {error}"
+        report["error"] = f"{type(error).__name__}: {metadata_helpers.redact_message(error)}"
     finally:
         if work_dir is not None and not args.keep_temp:
             try:

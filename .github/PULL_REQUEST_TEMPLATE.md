@@ -11,6 +11,7 @@
 - **测试环境**：Windows 版本 / FFmpeg 版本 / WHPX 或 TCG
 - **运行过的检查**：
   - [ ] `prepare.py` / `Setup-AMdownload.ps1`
+  - [ ] `verify_synthetic_library.py` / `verify_stage1_pipeline.py` / `verify_stage1_adapter.py`
   - [ ] `smoke_check.py`
   - [ ] `check_quarantine.py`
   - [ ] 其他验证（请在下方说明）

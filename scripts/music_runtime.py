@@ -7,6 +7,10 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
+from mutagen.mp4 import MP4Cover
+
+from catalog_metadata import is_valid_cover_bytes
+from library_index import check_media_path
 from project_paths import APP, FFMPEG_BIN, ROOT, configure_environment, scoped
 from validate_audio import FileDefectError, ToolUnavailableError, _probe_audio, _run_media_tool, catalog_id, redact_message
 
@@ -40,6 +44,16 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
     staging = staging or root / "staging"
     from src.mv import MVRipper
     from src.logger import GlobalLogger
+    from src.metadata import SongMetadata
+
+    to_mutagen_tags = SongMetadata.to_mutagen_tags
+
+    def png_cover_tags(metadata, embed_metadata):
+        tags = to_mutagen_tags(metadata, embed_metadata)
+        if covers := tags.get("covr"):
+            tags["covr"] = tuple(MP4Cover(bytes(item), imageformat=MP4Cover.FORMAT_PNG)
+                                 if is_valid_cover_bytes(item, "png") else item for item in covers)
+        return tags
 
     async def reject_video(self, url, *args, **kwargs):
         from src.tui.task_tree import NodeStatus, TaskTree
@@ -59,9 +73,9 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
             raise FileExistsError("A sibling track owns this staged path")
         if redact_message(final) != str(final):
             raise ValueError("Sensitive staged path")
-        scoped(folder / f"cover.{config.coverFormat}", staging, root=root)
-        for suffix in (".lrc", ".ttml"):
-            scoped(final.with_suffix(suffix), staging, root=root)
+        for output in (final, part, progressive, folder / f"cover.{config.coverFormat}",
+                       final.with_suffix(".lrc"), final.with_suffix(".ttml")):
+            check_media_path(output, staging, root)
         if create:
             folder.mkdir(parents=True, exist_ok=True)
             if on_prepared:
@@ -132,11 +146,13 @@ def scoped_media(root=ROOT, *, staging=None, ffmpeg_bin=FFMPEG_BIN, on_prepared=
     rip._decode_verify_alac = decode
     save.ffmpeg_reencapsulate = remux
     rip.run_sync = finish_local_write
+    SongMetadata.to_mutagen_tags = png_cover_tags
     try:
         yield paths
     finally:
         (rip.prepare_paths, rip.check_song_exists, rip._decode_verify_alac,
          save.ffmpeg_reencapsulate, rip.run_sync, MVRipper.rip) = original
+        SongMetadata.to_mutagen_tags = to_mutagen_tags
 
 
 async def close_clients():

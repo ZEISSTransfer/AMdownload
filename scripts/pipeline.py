@@ -2,15 +2,18 @@
 
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import asdict, fields
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
 import backend
-from catalog_metadata import (CatalogParser, build_source_info, default_language_for_regions,
+from catalog_metadata import (CatalogParser, build_source_info, cover_acquisition_fields, cover_source_fields,
+                              default_language_for_regions,
                               normalize_regions, redact_message, report_safe, safe_metadata_text,
                               source_fields, validate_language_tag)
 import library_index
@@ -193,8 +196,14 @@ class PipelineRunner:
     def retry_task(self, task_id: str | None = None, *, open_folder: bool | None = None,
                    staged_path: Path | None = None, fetch_quality=True) -> dict:
         self._acquire_lock()
-        task = (task_store.load_task_record(self.root, task_id) if task_id is not None
-                else task_store.find_latest_retryable_task(self.root))
+        if task_id is not None:
+            task = task_store.load_task_record(self.root, task_id)
+        else:
+            # A crash after the last audio import leaves zero retryable tracks.
+            task = next((record for record in task_store.list_task_records(self.root, limit=None)
+                         if record["summary"]["retryable"] or record.get("cover_finalization_error")
+                         or record.get("_pending_cover_finalization") or record.get("stage") == "tracks_pending"
+                         or any(t.get("_pending_cover_copy") for t in record["tracks"])), None)
         if task is None:
             raise LookupError("No retryable task is available")
         previously_available = set(task_store.destination_files(self.root, task, complete_only=True))
@@ -334,7 +343,9 @@ class PipelineRunner:
             if staged_only:
                 raise validation.ValidationErrorBase("Restore the staged file or retry the original task")
             track["stage"] = "download_pending"
-            track.pop("staged_path", None)
+            for key in ("staged_path", "retained_in_staging", "cover_acquisition", "cover_source", "cover_targets_before",
+                        "covers_copied", "covers_preserved", "_pending_cover_copy"):
+                track.pop(key, None)
             quality, (session, _) = self._inspect_quality(task, track, online)
             selected = quality["selected_alac"]
             if selected is None:
@@ -364,6 +375,10 @@ class PipelineRunner:
             if outcome.staged_path:
                 staged = self._staged_path(task, outcome.staged_path)
                 track.update(staged_path=str(staged), stage="staged_pending_validation")
+                if acquisition := cover_acquisition_fields(outcome.cover_acquisition):
+                    track["cover_acquisition"] = acquisition
+                else:
+                    track.pop("cover_acquisition", None)
                 track["download_reference"] = {key: track.get(key) for key in ("title", "title_sha256", "codec_id", "source")}
                 if outcome.status == "needs_review":
                     self._save_validation(task, track, {
@@ -454,9 +469,19 @@ class PipelineRunner:
                     "prior_index_entry", "tags", "assets", "tag_warnings", "tag_expectations", "index_key",
                     "duplicate_verified", "duplicate_cleaned", "duplicate_cleanup_files", "pcm_verified", "pcm_match",
                     "pcm_sha256", "existing_pcm_sha256", "conflict_detail", "replaced_missing_library_path",
-                    "coexisting_library_tiers", "existing_edition", "existing_source", "passed", "staged_sha256"):
+                    "coexisting_library_tiers", "existing_edition", "existing_source", "passed", "staged_sha256",
+                    "cover_targets_before", "covers_copied", "covers_preserved"):
             if key in record:
                 track[key] = record[key]
+        if "cover_acquisition" in record:
+            if acquisition := cover_acquisition_fields(record["cover_acquisition"]):
+                track["cover_acquisition"] = acquisition
+            else:
+                track.pop("cover_acquisition", None)
+        if binding := cover_source_fields(record.get("cover_source")):
+            track["cover_source"] = binding
+        else:
+            track.pop("cover_source", None)
         if "audio" not in record and record.get("actual"):
             track["audio"] = record["actual"]
         if record.get("stage"):
@@ -469,7 +494,11 @@ class PipelineRunner:
         if track.get("source"):
             record["source"] = track["source"]
             record.update(source_fields(track["source"]))
-        self._apply_validation(task, track, record)
+        if acquisition := cover_acquisition_fields(record.get("cover_acquisition", track.get("cover_acquisition"))):
+            record["cover_acquisition"] = acquisition
+        else:
+            record.pop("cover_acquisition", None)
+            track.pop("cover_acquisition", None)
         directory = task_store.task_artifacts_dir(self.root, task["task_id"]) / "validation"
         attempt = task["attempt_count"]
         while True:
@@ -480,11 +509,13 @@ class PipelineRunner:
         library_index.atomic_write_json(path, report_safe({"song_id": track["song_id"], **record}))
         track["validation_report_path"] = str(path)
         track.setdefault("validation_reports", []).append(str(path))
+        self._apply_validation(task, track, record)
 
     def _validate_and_import_track(self, task, track, path, quality):
         source = self._apply_quality(track, report_fields(quality), cached=True)
         record = validation.validate_staged_file(path, quality_data=quality, root=self.root, ffmpeg_bin=self.ffmpeg_bin,
                                                  task_id=task["task_id"], source_info=source, index_writer=self.index_writer,
+                                                 cover_acquisition=track.get("cover_acquisition"),
                                                  sidecar_transfer=self.sidecar_transfer,
                                                  checkpoint=lambda record: self._apply_validation(task, track, record))
         self._save_validation(task, track, record)
@@ -502,7 +533,9 @@ class PipelineRunner:
                                                        "tag_expectations")}
             pending.update(destination=str(destination), index_written=track.get("indexed", False))
             pending.update((key, track[key]) for key in ("prior_index_entry", "replaced_missing_library_path",
-                                                         "coexisting_library_tiers") if key in track)
+                                                         "coexisting_library_tiers", "cover_acquisition", "cover_source",
+                                                         "cover_targets_before", "covers_copied", "covers_preserved")
+                           if key in track)
         if pending is None:
             return False
         record = validation.recover_pending_import(pending, root=self.root, index_writer=self.index_writer,
@@ -512,12 +545,29 @@ class PipelineRunner:
         return True
 
     def _finalize_task_covers(self, task):
-        if task.get("stage") == "resolve_pending" or any(t["status"] == "retryable" for t in task["tracks"]):
-            return
-        task.pop("cover_finalization_error", None)
+        resume = None
         try:
             staging = task_store.task_staging_dir(self.root, task["task_id"])
+            if checkpoint := task.get("_pending_cover_finalization"):
+                resume = scoped(Path(checkpoint["file"]), staging, root=self.root)
+                if (str(resume) != checkpoint["file"] or resume.stem.lower() != "cover"
+                        or resume.suffix.lower() not in validation._COVER_EXTENSIONS
+                        or checkpoint["action"] not in ("archived_to_library", "kept_existing_library_cover",
+                                                        "cleaned_after_duplicate")):
+                    raise ValueError("Invalid cover finalization checkpoint")
+                try:
+                    resume.lstat()
+                except FileNotFoundError:
+                    self._acknowledge_cover_finalization(task)
+                    resume = None
+            if (task.get("stage") == "resolve_pending" or (task.get("task_error") or {}).get("retryable")
+                    or any(t["status"] == "retryable" for t in task["tracks"])):
+                return
+            task.pop("cover_finalization_error", None)
             folders = {path.parent for path in scoped_files(staging, "cover.*", root=self.root)}
+            unfinished = {self._staged_path(task, Path(t["staged_path"])).parent for t in task["tracks"]
+                          if t.get("_pending_cover_copy")}
+            folders.update(unfinished)
             if not folders:
                 return
             pending_folders = set()
@@ -534,31 +584,55 @@ class PipelineRunner:
             task["cover_finalization_error"] = type(error).__name__
             return
 
-        finalized = len(task.get("cover_finalization", ()))
-        for folder, tracks in sorted(tracks_by_folder.items()):
+        resume_folder = resume.parent if resume is not None else None
+        for folder, tracks in sorted(tracks_by_folder.items(), key=lambda item: (item[0] != resume_folder, item[0])):
             try:
-                if (any(t["status"] == "needs_review" for t in tracks)
-                        or any(p.suffix.lower() == ".m4a" for p in scoped(folder, staging, root=self.root).iterdir())):
+                if task.get("_pending_cover_finalization") and folder != resume_folder:
+                    break
+                if (any(t["status"] == "needs_review" or t.get("pending_sidecars") or t.get("retained_in_staging")
+                        or t.get("stage") != "complete" for t in tracks)
+                        or folder.exists() and any(p.suffix.lower() == ".m4a"
+                                                   for p in scoped(folder, staging, root=self.root).iterdir())):
                     continue
                 self._finalize_covers_in_folder(task, folder, tracks)
             except (KeyError, TypeError, OSError, ValueError, RuntimeError) as error:
                 task["cover_finalization_error"] = type(error).__name__
-
-        if len(task.get("cover_finalization", ())) > finalized:
-            try:
-                self._prune_task_staging(staging, pending_folders)
-            except (OSError, ValueError, RuntimeError) as error:
-                task["cover_finalization_error"] = type(error).__name__
+                if task.get("_pending_cover_finalization"):
+                    break
 
     def _finalize_covers_in_folder(self, task, folder, tracks):
+        staging = task_store.task_staging_dir(self.root, task["task_id"])
+        folder = scoped(folder, staging, root=self.root)
         library = self.root / "library"
         imports = [t for t in tracks if t["status"] == "imported"]
         if not imports and not any(t["status"] == "already_in_library" and t.get("duplicate_cleaned") for t in tracks):
             return
         covers = [scoped(cover, folder, root=self.root) for cover in validation._covers(folder, self.root)]
         covers = [cover for cover in covers if cover.is_file()]
+        for track in imports:
+            if intent := track.get("_pending_cover_copy"):
+                target = scoped(Path(intent["file"]), library, root=self.root)
+                if (target.parent != Path(track["library_path"]).parent or target.stem.lower() != "cover"
+                        or target.suffix.lower() not in validation._COVER_EXTENSIONS):
+                    raise ValueError("Invalid cover copy checkpoint")
+                source = scoped(folder / target.name, staging, root=self.root)
+                if source not in covers:
+                    if not target.is_file():
+                        raise ValueError("Interrupted cover copy lost both files")
+                    covers.append(source)
         if not covers:
             return
+        for cover in covers:
+            library_index.check_media_path(cover, staging, self.root)
+            if any(Path(item["file"]) == cover for item in task.get("cover_finalization", ())):
+                raise ValueError("A new file appeared at a finalized cover path")
+        identities = {cover: self._cover_identity(cover) for cover in covers}
+        if checkpoint := task.get("_pending_cover_finalization"):
+            covers.sort(key=lambda cover: str(cover) != checkpoint["file"])
+            if str(covers[0]) != checkpoint["file"]:
+                raise ValueError("Cover finalization checkpoint has a different owner")
+            if task.get("_pending_cover_identity", identities[covers[0]]) != identities[covers[0]]:
+                raise ValueError("Staged cover changed since the unlink checkpoint")
         # A sibling can supply artwork on a later attempt. Check ownership before
         # copying, then refresh even if a prior attempt copied but failed to commit.
         index_path = validation._index_path(self.root)
@@ -566,54 +640,218 @@ class PipelineRunner:
         artifacts = []
         for track in imports:
             path = scoped(Path(track["library_path"]), library, root=self.root)
+            library_index.check_media_path(path, library, self.root)
             key = track.get("index_key") or track["song_id"]
             entry = index.get(key)
-            if (not library_index.valid_entry(entry) or entry.get("task_id") != task["task_id"]
+            if (library_index.parse_index_key(key)[0] != track["song_id"]
+                    or not library_index.valid_entry(entry) or entry.get("task_id") != task["task_id"]
                     or scoped(Path(entry["file"]), library, root=self.root) != path
                     or entry["sha256"] != track["sha256"] or validation.digest(path) != track["sha256"]):
                 raise ValueError("Imported album track changed before cover finalization")
             artifacts.append((track, path, entry))
-        for directory in sorted({path.parent for _, path, _ in artifacts}):
+        directories = {path.parent for _, path, _ in artifacts}
+        if len(directories) > 1:
+            raise ValueError("Staged covers do not have a unique library directory")
+
+        actions = {}
+        if directories:
+            directory, = directories
             for cover in covers:
-                target = scoped(directory / cover.name, directory, root=self.root)
+                target = scoped(directory / cover.name, library, root=self.root)
+                for track in imports:
+                    intent = track.get("_pending_cover_copy")
+                    if intent and intent["file"] == str(target):
+                        if target.is_file():
+                            data = library_index.read_cover_bytes(target, library, self.root)
+                            if hashlib.sha256(data).hexdigest() == intent["sha256"]:
+                                self._record_cover_copy(track, target)
+                        track.pop("_pending_cover_copy")
+                        task_store.save_task_record(self.root, task)
                 if not target.is_file():
+                    owner, data = self._cover_copy_owner(cover, artifacts)
+                    owner["_pending_cover_copy"] = {"file": str(target), "sha256": hashlib.sha256(data).hexdigest()}
+                    task_store.save_task_record(self.root, task)
                     try:
-                        validation._copy_no_replace(cover, target, library, self.root)
+                        validation._copy_no_replace(cover, target, library, self.root, data=data)
                     except FileExistsError:
-                        if not target.is_file():
+                        if scoped(target, library, root=self.root) != target or not target.is_file():
                             raise
+                    else:
+                        self._record_cover_copy(owner, target)
+                    owner.pop("_pending_cover_copy")
+                    task_store.save_task_record(self.root, task)
                 if not target.is_file():
                     raise OSError("Missing library cover")
-        refresh = []
-        for track, path, entry in artifacts:
-            fields = validation._refresh_artifact(track, path, self.root)
-            if any(entry.get(k) != v or track.get(k) != v for k, v in fields.items()):
-                entry.update(fields)
-                refresh.append((track, fields))
-        if refresh:
-            (self.index_writer or library_index.save_index)(index_path, index)
-            for track, fields in refresh:
-                track.update(fields, assets_refreshed_after_import=True)
-            task_store.save_task_record(self.root, task)
-        action = "archived_to_library" if imports else "cleaned_after_duplicate"
-        for cover in covers:
-            scoped(cover, folder, root=self.root).unlink()
-            task.setdefault("cover_finalization", []).append(report_safe({"file": str(cover), "action": action}))
+                written = any(target == Path(file) for track in imports for file in track.get("covers_copied") or ())
+                actions[cover] = "archived_to_library" if written else "kept_existing_library_cover"
+            self._refresh_finalized_covers(task, artifacts, index_path, index)
 
-    def _prune_task_staging(self, staging, pending_folders):
-        directories = [staging]
-        for candidate in directories:
-            folder = scoped(candidate, staging, root=self.root)
-            if folder != candidate or folder in pending_folders:
+        for cover in covers:
+            task["_pending_cover_finalization"] = {"file": str(cover),
+                                                    "action": actions.get(cover, "cleaned_after_duplicate")}
+            task["_pending_cover_identity"] = identities[cover]
+            task_store.save_task_record(self.root, task)
+            library_index.check_media_path(cover, staging, self.root)
+            if self._cover_identity(cover) != identities[cover]:
+                raise ValueError("Staged cover changed before cleanup")
+            scoped(cover, folder, root=self.root).unlink(missing_ok=True)
+            self._acknowledge_cover_finalization(task)
+
+    @staticmethod
+    def _cover_identity(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+    @staticmethod
+    def _record_cover_copy(track, target):
+        previous = {Path(file) for file in track.get("covers_copied") or ()}
+        track["covers_copied"] = sorted(map(str, previous | {target}))
+        track["covers_preserved"] = [file for file in track.get("covers_preserved") or () if Path(file) != target]
+
+    def _cover_copy_owner(self, cover, artifacts):
+        """Never choose an arbitrary sibling when several embedded images differ."""
+        data = library_index.read_cover_bytes(cover, self.root / "staging", self.root)
+        digest = hashlib.sha256(data).hexdigest()
+        candidates = {}
+        has_acquisition = False
+        for track, path, _ in artifacts:
+            acquisition = cover_acquisition_fields(track.get("cover_acquisition"))
+            if not acquisition:
                 continue
-            for path in folder.iterdir():
-                child = scoped(path, staging, root=self.root)
-                if child == path and child.is_dir():
-                    directories.append(child)
-        for candidate in reversed(directories[1:]):
-            folder = scoped(candidate, staging, root=self.root)
-            if folder == candidate and folder not in pending_folders and not any(folder.iterdir()):
-                folder.rmdir()
+            has_acquisition = True
+            if cover.name.lower() != f"cover.{acquisition['format']}":
+                continue
+            candidates.setdefault(acquisition["sha256"], (track, path, acquisition))
+        if not candidates:
+            # Legacy shared artwork and single-track auxiliary formats have
+            # no source binding. Do not guess between multiple modern owners.
+            if has_acquisition and len(artifacts) > 1:
+                raise ValueError("Unclaimed shared cover format")
+            return artifacts[0][0], data
+        if digest not in candidates and len(candidates) != 1:
+            raise ValueError("Ambiguous shared artwork")
+        track, path, acquisition = candidates.get(digest, next(iter(candidates.values())))
+        embedded = validation._matching_cover_atom(validation._mp4_tags(path), acquisition)
+        if embedded is None:
+            raise ValueError("Missing matching embedded artwork")
+        return track, embedded
+
+    def _refresh_finalized_covers(self, task, artifacts, index_path, index):
+        updates = []
+        index_changed = False
+        for track, path, entry in artifacts:
+            values = validation._refresh_artifact(track, path, self.root)
+            acquisition = cover_acquisition_fields(track.get("cover_acquisition"))
+            binding = (validation.resolve_trusted_cover_source(path, validation._mp4_tags(path), acquisition, root=self.root)
+                       if acquisition is not None else None)
+            updated_entry = {**entry, **values}
+            updated_track = {**track, **values}
+            for item in (updated_entry, updated_track):
+                if binding is None:
+                    item.pop("cover_source", None)
+                else:
+                    item["cover_source"] = binding
+            entry_changed = entry != updated_entry
+            if entry_changed:
+                entry.clear()
+                entry.update(updated_entry)
+                index_changed = True
+            changed = entry_changed or track != updated_track
+            if report_path := track.get("validation_report_path"):
+                directory = task_store.task_artifacts_dir(self.root, task["task_id"]) / "validation"
+                receipt = scoped(Path(report_path), directory, root=self.root)
+                if (receipt.parent != directory or not re.fullmatch(re.escape(track["song_id"]) + r"-attempt[0-9]+\.json", receipt.name)
+                        or track.get("validation_reports", [report_path])[-1:] != [report_path]):
+                    raise ValueError("Unexpected validation report path")
+                library_index.check_media_path(receipt, directory, self.root)
+                report = json.loads(receipt.read_text(encoding="utf-8"))
+                if (report.get("song_id") != track["song_id"] or report.get("sha256") != track["sha256"]
+                        or report.get("library_path") != str(path) or report.get("status") != "imported"):
+                    raise ValueError("Validation report belongs to a different import")
+                revised = {**report, "assets": values["assets"], "tag_warnings": values["tag_warnings"]}
+                for key in ("covers_copied", "covers_preserved"):
+                    if key in track:
+                        revised[key] = track[key]
+                        if isinstance(report.get("sidecars"), dict):
+                            revised["sidecars"] = {**revised["sidecars"], key: track[key]}
+                if binding:
+                    revised["cover_source"] = binding
+                else:
+                    revised.pop("cover_source", None)
+                if revised != report:
+                    revised["assets_refreshed_after_import"] = True
+                    library_index.atomic_write_json(receipt, report_safe(revised))
+                    changed = True
+            if changed:
+                updates.append((track, updated_track))
+        if index_changed:
+            (self.index_writer or library_index.save_index)(index_path, index)
+        for track, updated in updates:
+            track.clear()
+            track.update(updated, assets_refreshed_after_import=True)
+        if updates:
+            task_store.save_task_record(self.root, task)
+
+    def _acknowledge_cover_finalization(self, task):
+        checkpoint = task.pop("_pending_cover_finalization")
+        task.pop("_pending_cover_identity", None)
+        finalized = task.setdefault("cover_finalization", [])
+        if not any(item["file"] == checkpoint["file"] for item in finalized):
+            finalized.append(checkpoint)
+        task_store.save_task_record(self.root, task)
+
+    def _empty_staging_directories(self, staging):
+        directories = [staging]
+        try:
+            for folder in directories:
+                info = folder.lstat()
+                if (not stat.S_ISDIR(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or scoped(folder, staging, root=self.root) != folder):
+                    return None
+                directories.extend(folder.iterdir())
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return directories
+
+    def _can_prune_task_staging(self, task, staging, pending) -> bool:
+        if (task.get("stage") != "complete" or task.get("cover_finalization_error")
+                or (task.get("task_error") or {}).get("retryable") or "_pending_cover_finalization" in task):
+            return False
+        if staging != task_store.task_staging_dir(self.root, task["task_id"]):
+            return False
+        for track in task["tracks"]:
+            if (track["status"] in {"retryable", "needs_review"} or track.get("stage") != "complete"
+                    or track.get("retained_in_staging") or track.get("pending_sidecars") or track.get("_pending_cover_copy")):
+                return False
+            if track.get("staged_path"):
+                path = self._staged_path(task, Path(track["staged_path"]))
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return False
+        for entry in pending.values():
+            paths = [entry["staged_path"], *(item["source"] for item in entry.get("pending_sidecars") or [])]
+            if entry.get("task_id") == task["task_id"] or any(
+                    scoped(Path(path), self.root / "staging", root=self.root).is_relative_to(staging) for path in paths):
+                return False
+        return self._empty_staging_directories(staging) is not None
+
+    def _prune_task_staging(self, staging):
+        if staging.parent != self.root / "staging" / ".tasks":
+            raise ValueError("Expected a per-task staging directory")
+        for folder in reversed(self._empty_staging_directories(staging) or ()):
+            folder = scoped(folder, staging, root=self.root)
+            info = folder.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return
+            folder.rmdir()
 
     def _finish_attempt(self, task, *, open_folder, previously_available=()):
         if task["stage"] == "tracks_pending" and not any(t["status"] == "retryable" for t in task["tracks"]):
@@ -621,15 +859,12 @@ class PipelineRunner:
         self._finalize_task_covers(task)
         # Release the empty per-task workspace on completion. Folder pruning
         # never ascends to the workspace itself or the shared .tasks parent.
-        if (task.get("cover_finalization") and task.get("stage") == "complete"
-                and not task.get("cover_finalization_error")):
+        if task.get("stage") == "complete":
             try:
                 staging = task_store.task_staging_dir(self.root, task["task_id"])
-                if staging.is_dir() and not any(staging.iterdir()) and not any(
-                        scoped(Path(entry["staged_path"]), self.root / "staging", root=self.root).is_relative_to(staging)
-                        for entry in library_index.load_pending_index(self.root).values()):
-                    staging.rmdir()
-            except (OSError, ValueError, RuntimeError) as error:
+                if staging.is_dir() and self._can_prune_task_staging(task, staging, library_index.load_pending_index(self.root)):
+                    self._prune_task_staging(staging)
+            except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
                 task["cover_finalization_error"] = type(error).__name__
         task_store.save_task_record(self.root, task)
         task["attempts"].append({"attempt": task["attempt_count"], "finished_at_utc": task_store.utc_now(),

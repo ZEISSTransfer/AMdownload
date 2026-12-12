@@ -2,22 +2,43 @@
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
-from catalog_metadata import (build_source_info, default_language_for_regions, extract_edition_markers, format_edition,
-                              normalize_region, normalize_regions, redact_message, safe_metadata_text, validate_language_tag)
+from catalog_metadata import (MAX_COVER_BYTES, build_source_info, cover_acquisition_fields, cover_https_url,
+                              cover_request_url, cover_source_key, default_language_for_regions, extract_edition_markers, format_edition,
+                              is_valid_cover_bytes, normalize_region, normalize_regions, redact_message,
+                              resolve_cover_target, safe_metadata_text, validate_language_tag)
+import library_index
 from project_paths import FFMPEG_BIN, ROOT, scoped
 from task_store import task_staging_dir
-from validate_audio import QualityReferenceError, ToolUnavailableError, ValidationErrorBase
+from validate_audio import QualityReferenceError, ToolUnavailableError, ValidationErrorBase, _matching_cover_atom, _mp4_tags
 
 MUSIC_HOSTS = {"music.apple.com", "beta.music.apple.com"}
 REDIRECT_HOSTS = MUSIC_HOSTS | {"itunes.apple.com", "apple.co"}
 CATALOG_SONG = re.compile(r"https://amp-api\.music\.apple\.com/v1/catalog/([a-z]{2})/songs/([0-9]+)")
 _song_evidence = ContextVar("song_evidence", default=None)
+_cover_context = ContextVar("cover_context", default=None)
+_cover_http_context = ContextVar("cover_http_context", default=None)
+_COVER_CACHE_LIMIT = 64
+_COVER_CACHE_BYTES = 128 * 1024 * 1024
+
+
+@dataclass
+class CoverContext:
+    song_id: str
+    active: bool = True
+    acquisition: dict | None = None
+
+
+@dataclass
+class _CoverHTTPContext:
+    contacted: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +84,7 @@ class DownloadOutcome:
     reason: str | None = None
     error_type: str | None = None
     sidecar_errors: list[dict] | None = None
+    cover_acquisition: dict | None = None
 
 
 class UnsupportedLinkError(ValidationErrorBase):
@@ -179,6 +201,83 @@ async def _redirect_response(client, url):
     raise UnsupportedLinkError("The share link exceeded the redirect limit")
 
 
+def _public_cover_address(url):
+    split = cover_https_url(url)
+    if split is None or split.port not in (None, 443) or re.search(r"[{}]|%7[bd]", url, re.I):
+        return False
+    host = split.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    try:
+        address = ip_address(host)
+        return address.is_global and not address.is_multicast
+    except ValueError:
+        # Also reject abbreviated, integer, octal and hex IPv4 spellings.
+        return ("." in host and not host.endswith((".localhost", ".local", ".internal"))
+                and not re.fullmatch(r"(?:0x[a-f0-9]+|[0-9]+)(?:\.(?:0x[a-f0-9]+|[0-9]+))*", host))
+
+
+def _cover_redirect(url, location):
+    if not location or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 or ch == "\\"
+                           for ch in location):
+        return None
+    try:
+        if urlsplit(location).scheme or location.startswith("//"):
+            if cover_https_url("https:" + location if location.startswith("//") else location) is None:
+                return None
+        target = urljoin(url, location)
+        if _public_cover_address(target):
+            return target
+    except ValueError:
+        pass
+    return None
+
+
+async def _cover_response(url, evidence):
+    import httpx
+
+    async def check_response(response):
+        nonlocal redirect
+        # HTTPX parses Location even when automatic redirects are disabled.
+        if hop < 5 and response.has_redirect_location:
+            redirect = _cover_redirect(url, response.headers["location"])
+            if redirect is not None:
+                return
+        response.raise_for_status()
+
+    async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        client.event_hooks["response"].append(check_response)
+        for hop in range(6):
+            redirect = None
+            if not _public_cover_address(url):
+                raise ValueError("Invalid cover request address")
+            client.cookies.clear()
+            evidence.contacted = True
+            async with client.stream("GET", url, follow_redirects=False, headers={"Accept-Encoding": "identity"}) as response:
+                if redirect is not None:
+                    url = redirect
+                    continue
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise ValueError("Invalid cover content encoding")
+                length = response.headers.get("Content-Length")
+                if length is not None and (not re.fullmatch("[0-9]+", length) or int(length) > MAX_COVER_BYTES):
+                    raise ValueError("Cover payload exceeds the size limit")
+                data = bytearray()
+                chunks = response.aiter_bytes() if response.is_stream_consumed else response.aiter_raw()
+                async for chunk in chunks:
+                    if len(data) + len(chunk) > MAX_COVER_BYTES:
+                        raise ValueError("Cover payload exceeds the size limit")
+                    data.extend(chunk)
+                if length is not None and len(data) != int(length):
+                    raise ValueError("Incomplete cover payload")
+                return bytes(data)
+
+
+async def _anonymous_cover(url, cover_format, cover_size):
+    target = cover_request_url(url, cover_format, cover_size)
+    if not _public_cover_address(target):
+        raise ValueError("Invalid artwork address")
+    return await _cover_response(target, _cover_http_context.get() or _CoverHTTPContext())
+
+
 def guard_web_requests(api, *, check_status=True):
     import httpx
 
@@ -240,6 +339,13 @@ def guard_web_requests(api, *, check_status=True):
         return response
 
     api._request = checked
+    if not check_status and hasattr(api, "get_cover"):
+        api.get_cover = _anonymous_cover
+
+
+def _consume_cover_failure(future):
+    if not future.cancelled():
+        future.exception()
 
 
 def _http_status(error: Exception) -> int | None:
@@ -353,6 +459,8 @@ class UpstreamSession:
         self.loop = runtime.upstream.loop
         self.api = self.wrapper = None
         self.manifests = {}
+        self._cover_cache: dict[str, tuple[bytes, dict]] = {}
+        self._cover_inflight: dict[str, asyncio.Future] = {}
         self.requested_language = None
         self.account_regions = []
         try:
@@ -374,6 +482,8 @@ class UpstreamSession:
                 guard_web_requests(self.api)
                 self.fetch_manifest = self.api.download_m3u8
                 self.api.download_m3u8 = self._manifest
+                self.fetch_cover = _anonymous_cover
+                self.api.get_cover = self._get_cover
         except BaseException:
             self.close()
             raise
@@ -397,6 +507,86 @@ class UpstreamSession:
             self.manifests[url] = await self.fetch_manifest(url)
         return self.manifests[url]
 
+    async def _fetch_public_cover(self, url, cover_format, cover_size):
+        # The pinned URL cache and pending futures can leak state across requests.
+        # Fetch directly on an anonymous transport, including unindexed formats.
+        evidence = _CoverHTTPContext()
+        token = _cover_http_context.set(evidence)
+        try:
+            data = await self.fetch_cover(url, cover_format, cover_size)
+            return data, evidence.contacted
+        finally:
+            _cover_http_context.reset(token)
+
+    @staticmethod
+    def _remember_cover(meta, origin):
+        context = _cover_context.get()
+        if context is not None and context.active:
+            context.acquisition = cover_acquisition_fields({**meta, "origin": origin})
+
+    async def _get_cover(self, url, cover_format, cover_size) -> bytes:
+        context = _cover_context.get()
+        if context is not None and context.active:
+            context.acquisition = None
+        target = resolve_cover_target(url, cover_format, cover_size)
+        request_url = target["target_url"] if target else cover_request_url(url, cover_format, cover_size)
+        if not _public_cover_address(request_url):
+            raise ValueError("Invalid artwork address")
+        source_key = cover_source_key(url, cover_format, cover_size) if target is not None else None
+        if source_key is None:
+            data, _ = await self._fetch_public_cover(url, cover_format, cover_size)
+            return data
+
+        if (cached := self._cover_cache.get(source_key)) is not None:
+            data, meta = cached
+            self._remember_cover(meta, "memory_cache")
+            return data
+
+        cover_format, cover_size = target["format"], target["size"]
+        try:
+            index = library_index.load_index(self.root / "reports" / "library-index.json")
+        except (OSError, ValueError, RuntimeError):
+            index = {}
+        reused = library_index.find_verified_cover(index, source_key, cover_format, cover_size,
+                                                   library_root=self.root / "library", root=self.root)
+        if reused is not None:
+            data, meta = reused
+            self._remember_cover(meta, "library_reused")
+            return data
+
+        if (future := self._cover_inflight.get(source_key)) is not None:
+            data, meta = await asyncio.shield(future)
+            self._remember_cover(meta, "memory_cache")
+            return data
+
+        future = asyncio.get_running_loop().create_future()
+        self._cover_inflight[source_key] = future
+        try:
+            data, contacted = await self._fetch_public_cover(url, cover_format, cover_size)
+            if not is_valid_cover_bytes(data, cover_format, strict_structure=True):
+                raise ValueError("Invalid cover payload")
+            data = bytes(data)
+            meta = {"source_key_sha256": source_key, "format": cover_format, "size": cover_size,
+                    "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+            if contacted:
+                self._cover_cache[source_key] = data, meta
+            while (len(self._cover_cache) > _COVER_CACHE_LIMIT
+                   or sum(len(value[0]) for value in self._cover_cache.values()) > _COVER_CACHE_BYTES):
+                self._cover_cache.pop(next(iter(self._cover_cache)))
+            future.set_result((data, meta))
+            self._remember_cover(meta, "network" if contacted else "memory_cache")
+            return data
+        except BaseException as error:
+            if not future.done():
+                if isinstance(error, asyncio.CancelledError):
+                    future.cancel()
+                else:
+                    future.set_exception(error)
+                    _consume_cover_failure(future)
+            raise
+        finally:
+            self._cover_inflight.pop(source_key, None)
+
     def close(self):
         from creart import _created
 
@@ -411,16 +601,22 @@ class UpstreamSession:
                 closing.append(self.wrapper.close())
             await asyncio.gather(*closing)
 
-        if not self.loop.is_closed():
-            try:
-                with self.runtime.app_directory():
-                    self.runtime.close_loop(self.loop, close_clients())
-            finally:
-                # Release only singletons tied to this session's HTTP transports or event loop.
-                for key in ("src.api:WebAPI", "src.wrapper:WrapperClient", "asyncio.events:AbstractEventLoop",
-                            "src.tui.task_tree:TaskTree", "src.measurer:Measurer"):
-                    _created.pop(key, None)
-                self.manifests.clear()
+        try:
+            if not self.loop.is_closed():
+                try:
+                    for future in self._cover_inflight.values():
+                        future.cancel()
+                    with self.runtime.app_directory():
+                        self.runtime.close_loop(self.loop, close_clients())
+                finally:
+                    # Release singletons tied to this session's transports or event loop.
+                    for key in ("src.api:WebAPI", "src.wrapper:WrapperClient", "asyncio.events:AbstractEventLoop",
+                                "src.tui.task_tree:TaskTree", "src.measurer:Measurer"):
+                        _created.pop(key, None)
+                    self.manifests.clear()
+        finally:
+            self._cover_inflight.clear()
+            self._cover_cache.clear()
 
     def get_account_regions(self) -> list[str]:
         async def regions():
@@ -531,6 +727,7 @@ class UpstreamSession:
                          "songIdIndexMapping": {track_spec.song_id: info["index"]}})
         tasks = []
         prepared = []
+        cover_context = None
         manager = self.ripper.download_manager
         register = manager.register_task
 
@@ -539,6 +736,7 @@ class UpstreamSession:
             await register(task)
 
         async def rip_song():
+            nonlocal cover_context
             song = Song(id=track_spec.song_id, storefront=normalize_region(track_spec.storefront), url="", type=URLType.Song)
             # Catalog QA already established the track's availability in an account region.
             from src import rip
@@ -547,11 +745,38 @@ class UpstreamSession:
             async def verified(song_id, storefront):
                 return (song_id, storefront) == (track_spec.song_id, song.storefront)
 
+            cover_context = CoverContext(song_id=track_spec.song_id)
+            token = _cover_context.set(cover_context)
+            loop = asyncio.get_running_loop()
+            factory = loop.get_task_factory()
+            children = set()
+
+            def track_child(loop, coro, **kwargs):
+                child = (factory(loop, coro, **kwargs) if factory else asyncio.Task(coro, loop=loop, **kwargs))
+                context = kwargs.get("context")
+                owner = context.get(_cover_context) if context is not None else _cover_context.get()
+                if owner is cover_context:
+                    children.add(child)
+                    child.add_done_callback(children.discard)
+                    child.add_done_callback(_consume_cover_failure)
+                return child
+
+            loop.set_task_factory(track_child)
             rip.check_song_existence = verified
             try:
                 await self.ripper.rip_song(song, "alac", Flags(language=language), playlist=playlist, timeout_sec=300)
             finally:
-                rip.check_song_existence = original
+                cover_context.active = False
+                try:
+                    loop.set_task_factory(factory)
+                    leftovers = tuple(children)
+                    for leftover in leftovers:
+                        leftover.cancel()
+                    if leftovers:
+                        await asyncio.gather(*leftovers, return_exceptions=True)
+                finally:
+                    rip.check_song_existence = original
+                    _cover_context.reset(token)
 
         try:
             manager.register_task = capture
@@ -565,8 +790,19 @@ class UpstreamSession:
                     pass  # Inspect any exact output the ripper finished before timing out.
                 if not tasks:
                     return DownloadOutcome(False, status="retryable", reason="download_transient_failed")
-                return self._download_outcome(tasks[-1], prepared[-1] if prepared else None, Status, CodecNotFoundException,
-                                              SongNotPassIntegrityCheckException)
+                task, final = tasks[-1], prepared[-1] if prepared else None
+                outcome = self._download_outcome(task, final, Status, CodecNotFoundException, SongNotPassIntegrityCheckException)
+                if (task.status != Status.ALREADY_EXIST and task.metadata is not None
+                        and isinstance(task.metadata.cover, (bytes, bytearray)) and cover_context.acquisition is not None
+                        and hashlib.sha256(task.metadata.cover).hexdigest() == cover_context.acquisition["sha256"]
+                        and outcome.staged_path is not None):
+                    try:
+                        tags = _mp4_tags(outcome.staged_path)
+                        if _matching_cover_atom(tags, cover_context.acquisition) is not None:
+                            return replace(outcome, cover_acquisition=cover_acquisition_fields(cover_context.acquisition))
+                    except (OSError, ValueError, ValidationErrorBase):
+                        pass  # Staged validation owns any container or access error.
+                return outcome
         except ToolUnavailableError as error:
             return DownloadOutcome(False, status="retryable", reason=error.reason, error_type=type(error).__name__)
         except Exception as error:

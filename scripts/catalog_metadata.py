@@ -3,11 +3,243 @@
 import argparse
 from collections.abc import Iterable
 from functools import lru_cache
+import hashlib
+from ipaddress import IPv6Address
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
+import zlib
 
 from project_paths import APP, scoped
+
+
+MAX_COVER_BYTES = 64 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IEND = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+_COVER_FORMATS = {"jpg", "jpeg", "png"}
+_COVER_SIZE = re.compile(r"([1-9][0-9]{0,4})[xX]([1-9][0-9]{0,4})")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+_URL_CONTROL = re.compile(r"[\s\x00-\x1f\x7f-\x9f\\]")
+_JPEG_SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+_REPORT_URL_FIELDS = {"input_url", "resolved_url", "signed_urls_saved", "url_type"}
+_REPORT_PRIVATE_FIELDS = re.compile(
+    r"(?i)(?:.*[_-])?(?:urls?|token|password|passwd|authorization|apple_?id|dsid|account_?id|"
+    r"username|email|credentials?|sig|signature|cookies?|secret|api[_-]?key|"
+    r"(?:access|refresh|mediauser|developer|bearer)token)")
+
+
+def normalize_cover_format(value) -> str | None:
+    if isinstance(value, str) and (value := value.lower()) in _COVER_FORMATS:
+        return value
+    return None
+
+
+def normalize_cover_size(value) -> str | None:
+    if isinstance(value, str) and (match := _COVER_SIZE.fullmatch(value)):
+        width, height = map(int, match.groups())
+        if width <= 20000 and height <= 20000:
+            return f"{width}x{height}"
+    return None
+
+
+def cover_https_url(value):
+    """Parse a cover request with an unambiguous HTTPS authority."""
+    if not isinstance(value, str) or not value or _URL_CONTROL.search(value):
+        return None
+    try:
+        split = urlsplit(value)
+        host, port = split.hostname, split.port
+        if (split.scheme.lower() != "https" or split.username is not None or split.password is not None
+                or not host or port == 0):
+            return None
+        if split.netloc.startswith("["):
+            if not re.fullmatch(r"\[[0-9a-fA-F:.]+\](?::[0-9]+)?", split.netloc):
+                return None
+            IPv6Address(host)
+        else:
+            if not re.fullmatch(r"[^:\[\]]+(?::[0-9]+)?", split.netloc):
+                return None
+            name = host.encode("idna").decode("ascii").removesuffix(".").lower()
+            if len(name) > 253 or not all(_HOST_LABEL.fullmatch(label) for label in name.split(".")):
+                return None
+        return split
+    except (ValueError, UnicodeError):
+        return None
+
+
+def cover_request_url(url, cover_format, cover_size):
+    """Only expand the artwork path. A signed query must stay byte-for-byte intact."""
+    split = cover_https_url(url)
+    if (split is None or not isinstance(cover_format, str) or not re.fullmatch("[a-zA-Z0-9]{1,12}", cover_format)
+            or not normalize_cover_size(cover_size)):
+        return None
+    path = re.sub(r"\{w\}x\{h\}", normalize_cover_size(cover_size), split.path, flags=re.I)
+    if re.search(r"bb[^.]jpg$", path, re.I):
+        return None
+    path = re.sub(r"bb\.(?:jpe?g|png)$", "bb." + cover_format.lower(), path, flags=re.I)
+    target = split._replace(path=path, fragment="").geturl()
+    if re.search(r"[{}]|%7[bd]", target, re.I):
+        return None
+    return target
+
+
+def resolve_cover_target(url, cover_format, cover_size) -> dict | None:
+    norm_format = normalize_cover_format(cover_format)
+    norm_size = normalize_cover_size(cover_size)
+    if not norm_format or not norm_size:
+        return None
+    target_url = cover_request_url(url, norm_format, norm_size)
+    if (split := cover_https_url(target_url)) is None:
+        return None
+    host = split.hostname.lower()
+    norm_host = host
+    if re.fullmatch(r"is[0-9]+-ssl\.mzstatic\.com", host):
+        norm_host = "is-ssl.mzstatic.com"
+    elif re.fullmatch(r"is[0-9]+\.mzstatic\.com", host):
+        norm_host = "is.mzstatic.com"
+    elif host in ("is.mzstatic.com", "is-ssl.mzstatic.com"):
+        norm_host = "literal:" + host
+    return {"target_url": target_url.split("#", 1)[0], "host": host, "normalized_host": norm_host,
+            "port": None if split.port == 443 else split.port, "path": split.path, "query": split.query,
+            "format": norm_format, "size": norm_size}
+
+
+def cover_source_key(url, cover_format, cover_size) -> str | None:
+    target = resolve_cover_target(url, cover_format, cover_size)
+    if target is None:
+        return None
+    fields = ["amdownload-cover-v1", "https",
+              *(target[key] for key in ("normalized_host", "port", "path", "query", "format", "size"))]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _jpeg_has_image_marker(data):
+    offset, end = 2, len(data) - 2
+    frame = False
+    while offset < end and data[offset] == 0xFF:
+        while offset < end and data[offset] == 0xFF:
+            offset += 1
+        if offset == end:
+            return False
+        marker = data[offset]
+        offset += 1
+        if marker == 0x01:  # TEM is a standalone marker.
+            continue
+        if not (0xC0 <= marker <= 0xFE and not 0xD0 <= marker <= 0xD9 and offset + 2 <= end):
+            return False
+        length = int.from_bytes(data[offset:offset + 2], "big")
+        if length < 2 or offset + length > end:
+            return False
+        if marker in _JPEG_SOF:
+            if length < 11 or length != 8 + 3 * data[offset + 7]:
+                return False
+            height = int.from_bytes(data[offset + 3:offset + 5], "big")
+            width = int.from_bytes(data[offset + 5:offset + 7], "big")
+            if not 0 < width * height <= 200_000_000:
+                return False
+            frame = True
+        if marker == 0xDA:  # SOS
+            return frame and length >= 8 and length == 6 + 2 * data[offset + 2] and offset + length < end
+        offset += length
+    return False
+
+
+def _valid_png_chunks(data):
+    view = memoryview(data)
+    offset = len(PNG_SIGNATURE)
+    has_idat = False
+    idat_ended = False
+    while offset + 12 <= len(data):
+        length = int.from_bytes(view[offset:offset + 4], "big")
+        end = offset + 12 + length
+        kind = data[offset + 4:offset + 8]
+        if end > len(data) or not re.fullmatch(rb"[A-Za-z]{4}", kind):
+            return False
+        if zlib.crc32(view[offset + 4:end - 4]) != int.from_bytes(view[end - 4:end], "big"):
+            return False
+        if offset == len(PNG_SIGNATURE):
+            if kind != b"IHDR" or length != 13:
+                return False
+            width = int.from_bytes(view[offset + 8:offset + 12], "big")
+            height = int.from_bytes(view[offset + 12:offset + 16], "big")
+            if not (width and height and width * height <= 200_000_000):
+                return False
+            depth, color, compression, filtering, interlace = view[offset + 16:offset + 21]
+            allowed = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+            if depth not in allowed.get(color, ()) or compression or filtering or interlace > 1:
+                return False
+        elif kind == b"IHDR":
+            return False
+        if kind == b"IEND":
+            return length == 0 and has_idat and end == len(data)
+        if kind == b"IDAT":
+            if idat_ended:
+                return False
+            has_idat |= length > 0
+        elif has_idat:
+            idat_ended = True
+        offset = end
+    return False
+
+
+def is_valid_cover_bytes(data, cover_format, *, strict_structure=True) -> bool:
+    if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= MAX_COVER_BYTES:
+        return False
+    cover_format = normalize_cover_format(cover_format)
+    if cover_format in ("jpg", "jpeg"):
+        return (data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+                and (not strict_structure or _jpeg_has_image_marker(data)))
+    if cover_format == "png":
+        return data.startswith(PNG_SIGNATURE) and data.endswith(PNG_IEND) and _valid_png_chunks(data)
+    return False
+
+
+def is_sha256(value) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _cover_fields(data):
+    if not isinstance(data, dict):
+        return None
+    source_key, digest, length = (data.get(key) for key in ("source_key_sha256", "sha256", "bytes"))
+    cover_format = normalize_cover_format(data.get("format"))
+    cover_size = normalize_cover_size(data.get("size"))
+    if (not cover_format or not cover_size or not is_sha256(source_key) or not is_sha256(digest)
+            or type(length) is not int or not 0 < length <= MAX_COVER_BYTES):
+        return None
+    return {"source_key_sha256": source_key, "format": cover_format, "size": cover_size,
+            "sha256": digest, "bytes": length}
+
+
+def cover_source_fields(data) -> dict | None:
+    fields = _cover_fields(data)
+    if fields:
+        file = data.get("file")
+        if isinstance(file, str) and file == f"cover.{fields['format']}" and redact_message(file) == file:
+            return {**fields, "file": file}
+    return None
+
+
+def cover_acquisition_fields(data) -> dict | None:
+    fields = _cover_fields(data)
+    if not fields:
+        return None
+    origin = data.get("origin")
+    if not isinstance(origin, str) or origin not in ("network", "memory_cache", "library_reused"):
+        return None
+    fields["origin"] = origin
+    reused = data.get("reused_from")
+    if (isinstance(reused, str) and reused and reused == reused.strip()
+            and not reused.startswith(("/", "\\")) and ":" not in reused and ".." not in reused
+            and reused.replace("\\", "/").split("/")[-1].lower() == f"cover.{fields['format']}"
+            and all(part not in ("", ".") and not part.endswith((" ", "."))
+                    for part in reused.replace("\\", "/").split("/"))
+            and not re.search(r'[?*<>"|]', reused)
+            and not re.search(r"[\x00-\x1f\x7f-\x9f]", reused) and redact_message(reused) == reused):
+        fields["reused_from"] = reused
+    return fields
 
 
 _STOREFRONT_FALLBACK = {
@@ -161,7 +393,7 @@ def default_language_for_regions(account_regions, *, configured_language=None, l
 def redact_message(value) -> str:
     message = re.sub(
         r"(?i)[a-z][a-z0-9+.-]{0,31}(?::(?:\\?/){2}|%3a%2f%2f)\S*|(?<!\w)(?://|www\.)[\w.-]+\.[a-z]{2,}\S*"
-        r"|\bbearer\s+\S+|eyJ[\w=-]+\.[\w=-]+\.[\w=-]*",
+        r"|://\S*|\bbearer\s+\S+|eyJ[\w=-]+\.[\w=-]+\.[\w=-]*",
         "[redacted]", str(value))
     return re.sub(r"""(?i)(?:apple[ _-]?id|(?:apple[ _-]?)?account(?:[ _-]?(?:id|name))?|dsid|"""
                   r"""password|passwd|token|authorization|credentials?|username|2fa|signature|\bsig|cookie|secret|api[_-]?key|email)"""
@@ -178,12 +410,18 @@ def safe_metadata_text(value):
 def report_safe(value):
     """Last line of defense for nested legacy data, paths and diagnostics."""
     if isinstance(value, dict):
-        return {redact_message(key): False if key == "signed_urls_saved" else report_safe(item)
-                for key, item in value.items()
-                if not re.fullmatch(r"(?i)(?:.*[_-])?(?:urls?|token|password|passwd|authorization|apple_?id|"
-                                    r"dsid|account_?id|username|email|credentials?|sig|signature|cookies?|secret|api[_-]?key|"
-                                    r"(?:access|refresh|mediauser|developer|bearer)token)", key)
-                or key in ("input_url", "resolved_url")}
+        result = {}
+        for key, item in value.items():
+            key = str(key)
+            if (key not in _REPORT_URL_FIELDS and ("url" in key.lower() or _REPORT_PRIVATE_FIELDS.fullmatch(key))
+                    and not (Path(key).is_absolute() or re.match(r"^[a-zA-Z]:[\\/]", key))):
+                continue
+            if key in ("cover_acquisition", "cover_source") and item is not None:
+                item = (cover_acquisition_fields if key == "cover_acquisition" else cover_source_fields)(item)
+                if item is None:
+                    continue
+            result[redact_message(key)] = False if key == "signed_urls_saved" else report_safe(item)
+        return result
     if isinstance(value, (list, tuple)):
         return [report_safe(item) for item in value]
     return redact_message(value) if isinstance(value, str) else value
