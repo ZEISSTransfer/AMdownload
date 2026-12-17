@@ -20,6 +20,11 @@ from mutagen.mp4 import MP4, MP4Cover
 
 sys.dont_write_bytecode = True
 
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = TESTS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 import library_index
 import pipeline_source
 import validate_audio as validation
@@ -34,7 +39,7 @@ from verify_synthetic_library import (HI_RES, STANDARD, cleanup_work_dir, create
                                      read_json, require, require_accepted, require_backend_stopped, write_quality)
 
 SONG = "910000001"
-HIKARI = "1444573374"
+CROSS_REGION_SONG = "910000021"
 UNAVAILABLE = "910000009"
 COVER_TRACKS = tuple(str(910000000 + i) for i in range(1, 11))
 COVER_SIZE = "5000x5000"
@@ -119,10 +124,10 @@ class Catalog:
                                           headers={"Content-Language": "en-US"})
                 if request.method == "HEAD" or status != 200:
                     return httpx.Response(status)
-                title, artist, album_name = (("光 (Remastered 2018)", "宇多田 ヒカル", "初恋 - EP") if region == "jp"
-                                             else ("Hikari (Remastered 2018)", "Hikaru Utada", "First Love - EP"))
+                title, artist, album_name = (("サンプル曲 (Remastered 2018)", "サンプル歌手", "サンプル盤 - EP") if region == "jp"
+                                             else ("Sample Track (Remastered 2018)", "Sample Artist", "Sample Album - EP"))
                 if identifier == UNAVAILABLE:
-                    title, artist, album_name = "赤黑断龙", "Fixture Artist", "Fixture Album"
+                    title, artist, album_name = "示例缺曲", "Fixture Artist", "Fixture Album"
                 attr.update(name=title, artistName=artist, albumName=album_name, genreNames=["J-Pop"], trackNumber=3,
                             releaseDate="2018-11-06", isrc="JPABC1800001", isAppleDigitalMaster=True, audioLocale="ja",
                             composerName="作曲者", contentRating="clean", hasLyrics=True, hasTimeSyncedLyrics=True,
@@ -291,7 +296,7 @@ def regional_catalog_provenance(root, catalog):
                 and result["returned_language"] == "ja" and result["returned_language_basis"] == "content_language"
                 and result["language_fallback"] is True and session.api._catalog_content_languages[("jp", SONG)] == "ja",
                 "The catalog response language was not recorded as header evidence.")
-        require(result["returned_labels"]["title"] == "光 (Remastered 2018)" and result["album_artist"] == "宇多田 ヒカル"
+        require(result["returned_labels"]["title"] == "サンプル曲 (Remastered 2018)" and result["album_artist"] == "サンプル歌手"
                 and result["album_id"] == "100" and result["album_release_date"] == "2018-11-07"
                 and result["track_number"] == 3 and result["track_count"] == 9
                 and result["edition_markers"] == ["Remastered 2018", "EP", "Compilation"]
@@ -313,7 +318,7 @@ def regional_catalog_provenance(root, catalog):
             details = error.lookup_details
             require(error.reason == reason and details["lookup_stage"] == "account_catalog"
                     and details["checked_regions"] == {"us": 200, "cn": status}
-                    and details["catalog_preview"]["title"] == "Hikari (Remastered 2018)"
+                    and details["catalog_preview"]["title"] == "Sample Track (Remastered 2018)"
                     and details["catalog_preview"]["returned_language"] == "en-US"
                     and "https://" not in json.dumps(details), "A failed account check lost its safe catalog preview.")
         catalog.statuses[("GET", "us")] = 404
@@ -336,7 +341,7 @@ def regional_catalog_provenance(root, catalog):
         error = expect(QualityReferenceError, lambda: session.inspect_track_quality(SONG, "jp", "ja", regions))
         require(error.reason == "quality_lookup_failed" and error.lookup_details["lookup_stage"] == "manifest"
                 and error.lookup_details["source"]["availability_region"] == "cn"
-                and error.lookup_details["catalog_preview"]["title"] == "光 (Remastered 2018)",
+                and error.lookup_details["catalog_preview"]["title"] == "サンプル曲 (Remastered 2018)",
                 "The manifest failure lost the verified catalog and account evidence.")
     finally:
         session.close()
@@ -579,12 +584,12 @@ def staged_aac_not_treated_as_existing_alac(root, catalog):
 def cross_region_three_case_adapter(root, catalog):
     case_root = scoped(root / "cross-region", root, root=root)
     case_root.mkdir()
-    title = "Hikari (Remastered 2018)"
-    path = make_audio(case_root, HIKARI, seconds=2, spec=HI_RES, title=title,
+    title = "Sample Track (Remastered 2018)"
+    path = make_audio(case_root, CROSS_REGION_SONG, seconds=2, spec=HI_RES, title=title,
                       relative_path=Path("CN", title + ".m4a"))
-    quality = write_quality(case_root, path, HIKARI, HI_RES)
+    quality = write_quality(case_root, path, CROSS_REGION_SONG, HI_RES)
     seeded = validate_staged_file(path, root=case_root, quality_data={**quality, "title": title})
-    require_accepted(seeded, HIKARI)
+    require_accepted(seeded, CROSS_REGION_SONG)
     require(seeded["status"] == "imported", "The CN fixture failed to import.")
     before = library_snapshot(case_root)
     catalog.mode = "regional"
@@ -594,17 +599,17 @@ def cross_region_three_case_adapter(root, catalog):
     try:
         with (PipelineRunner(root=case_root, session_factory=lambda: session, backend_controller=OfflineBackend()) as runner,
               patch.object(session, "download_track", side_effect=AssertionError("Unexpected download")) as download):
-            jp = runner.submit_url(f"https://music.apple.com/jp/song/{HIKARI}", language="zh-Hans-CN")
+            jp = runner.submit_url(f"https://music.apple.com/jp/song/{CROSS_REGION_SONG}", language="zh-Hans-CN")
             jp_path = task_record_path(case_root, jp["task_id"])
             jp_before = jp_path.read_bytes()
-            us = runner.submit_url(f"https://music.apple.com/us/song/{HIKARI}", language="zh-Hans-CN")
-            for region, receipt, returned in (("jp", jp, "光 (Remastered 2018)"), ("us", us, title)):
+            us = runner.submit_url(f"https://music.apple.com/us/song/{CROSS_REGION_SONG}", language="zh-Hans-CN")
+            for region, receipt, returned in (("jp", jp, "サンプル曲 (Remastered 2018)"), ("us", us, title)):
                 track, = receipt["tracks"]
                 require(receipt["status"] == "already_in_library" and track["library_path"] == seeded["library_path"]
                         and track["audio"]["sample_rate"] == HI_RES[0] and track["audio"]["bit_depth"] == HI_RES[1]
                         and track["source"]["returned_labels"]["title"] == returned and track["metadata"]["title"] == title
                         and track["source"]["lookup_checks"] == {region: 200, "cn": 200}
-                        and track["source"]["availability_region"] == "cn" and track["index_key"] == HIKARI,
+                        and track["source"]["availability_region"] == "cn" and track["index_key"] == CROSS_REGION_SONG,
                         "The real adapter missed the CN library tier or lost the regional provenance.")
             us_path = task_record_path(case_root, us["task_id"])
             require(jp_path != us_path and jp_path.read_bytes() == jp_before and read_json(jp_path) == jp and read_json(us_path) == us
@@ -634,7 +639,7 @@ def cross_region_three_case_adapter(root, catalog):
                                     for secret in ("https://", "sig=private", "eyJfixture")),
                         "The real adapter lost availability distinctions, retry guidance or privacy.")
                 if account_check:
-                    require(track["catalog_preview"]["title"] == "赤黑断龙"
+                    require(track["catalog_preview"]["title"] == "示例缺曲"
                             and track["catalog_preview"]["returned_language"] == "en-US", "The US preview was lost.")
             download.assert_not_called()
             require(jp_path.read_bytes() == jp_before and us_path.read_bytes() == us_before and library_snapshot(case_root) == before,

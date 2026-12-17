@@ -13,11 +13,16 @@
 /tmp/
 /reports/
 
-# Local planning notes and internal deployment report helpers.
+# Local planning notes, internal deployment report helpers, and live debug probes.
 /docs/*-Planning.md
 /docs/Todo-List.md
 /scripts/finalize_report.py
 /scripts/write_flow_report.py
+/scripts/download_samples.py
+/scripts/check_no_alac.py
+/scripts/probe_full_login.py
+/scripts/probe_login_deadlines.py
+/scripts/probe_login_transport.py
 
 # Runtime files that may also be created outside the default directories.
 .applemusicdecrypt_history

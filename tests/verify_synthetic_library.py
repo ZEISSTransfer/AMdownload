@@ -12,6 +12,11 @@ from uuid import uuid4
 
 sys.dont_write_bytecode = True
 
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = TESTS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 import backend
 import library_index
 from project_paths import FFMPEG_BIN, ROOT, configure_environment, require_tools, scoped, scoped_files
@@ -45,10 +50,11 @@ def create_work_dir(requested):
                                      if not path.is_relative_to(default_parent))
     candidate = requested or default_parent / f"synthetic-library-{uuid4().hex[:8]}"
     candidate = Path(os.path.abspath(candidate.expanduser()))
+    project_drive = ROOT.resolve().drive.casefold()
 
     def check_location(path):
-        require(os.name != "nt" or path.drive.casefold() == "d:",
-                "The work directory must be on drive D.")
+        require(os.name != "nt" or not project_drive or path.drive.casefold() == project_drive,
+                "The work directory must be on the same drive as the project root.")
         require(not ROOT.is_relative_to(path)
                 and not any(path.is_relative_to(ROOT / name) for name in RUNTIME_PATHS),
                 "The work directory overlaps the project root or its runtime data.")
@@ -333,9 +339,13 @@ def verify_invalid_container(root):
 def verify_empty_quarantine(root):
     empty = root / "empty-quarantine"
     copy_scripts(empty)
+    tests_dir = empty / "tests"
+    tests_dir.mkdir(parents=True)
+    quarantine_check = tests_dir / "check_quarantine.py"
+    shutil.copy2(TESTS_DIR / "check_quarantine.py", quarantine_check)
     require(not (empty / "staging").exists() and not (empty / "reports").exists(),
             "The quarantine fixture needs a fresh root.")
-    run_script(empty, "check_quarantine.py")
+    run(empty, [sys.executable, "-B", str(quarantine_check)])
     report = read_json(empty / "reports" / "quarantine-fixture-check.json")
     require(report["return_code"] == 1 and all(report[key] is True for key in
             ("passed", "staged_fixture_removed", "quarantined", "library_index_unchanged")),
@@ -668,7 +678,7 @@ def verify_rich_tag_inspection(root):
     require(missing["tag_warnings"] == ["Cover missing (catalog lists artwork)", "Lyrics missing (catalog lists lyrics)"],
             "Expected cover and lyrics gaps were not reported.")
 
-    metadata = {"title": "光 (Remastered 2018) (feat. Guest)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"}
+    metadata = {"title": "サンプル曲 (Remastered 2018) (feat. Guest)", "artist": "サンプル歌手", "album": "サンプル盤 - EP"}
     cover = add_rich_tags(root, path, **metadata)
     quality.update(metadata, album_artist="Album Artist", disc_number=2, track_number=4, track_count=18,
                    release_date="2018-11-06", album_release_date="2018-11-07", record_label="Fixture Records",
@@ -834,6 +844,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, help="Isolated empty directory on drive D (default: project tmp).")
+    parser.add_argument("--work-dir", type=Path,
+                        help="Isolated empty directory on the project drive (default: project tmp).")
     parser.add_argument("--keep-temp", action="store_true", help="Keep the work directory after a successful run.")
     raise SystemExit(main(parser.parse_args()))

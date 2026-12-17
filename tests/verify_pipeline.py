@@ -1,4 +1,4 @@
-"""Run the Stage 1 pipeline offline in an isolated D-drive directory."""
+"""Run the single-entry pipeline offline in an isolated workspace."""
 
 import argparse
 import asyncio
@@ -20,6 +20,11 @@ import zlib
 from mutagen.mp4 import MP4, MP4Cover
 
 sys.dont_write_bytecode = True
+
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPTS_DIR = TESTS_DIR.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import backend
 import catalog_metadata as metadata_helpers
@@ -266,12 +271,12 @@ def storefront_language_and_edition_rules(root):
             and default_language_for_regions(["jp"]) == "ja"
             and default_language_for_regions(["us"], configured_language="fr-FR", link_region="jp") == "fr-FR",
             "Locale or storefront normalization was inconsistent.")
-    require(extract_edition_markers(title="光 (with The Live Band)【リマスター】",
-                                    album="Hikari [Deluxe Edition] - EP", is_compilation=True)
+    require(extract_edition_markers(title="サンプル曲 (with The Live Band)【リマスター】",
+                                    album="Sample Track [Deluxe Edition] - EP", is_compilation=True)
             == ["リマスター", "Deluxe Edition", "EP", "Compilation"], "Edition markers included a featuring credit.")
     for cue in ("Remastered 2018", "2018 Remastered", "Single Version", "Deluxe Edition", "Live at Budokan",
                 "重制版", "Radio Edit", "Extended Mix"):
-        require(extract_edition_markers(title=f"光 ({cue})", album="光 - Single") == [cue, "Single"],
+        require(extract_edition_markers(title=f"サンプル曲 ({cue})", album="サンプル曲 - Single") == [cue, "Single"],
                 f"Missing edition {cue}")
     for word in ("I Live Here", "Live and Let Live", "I Edit Movies", "Mix It Up", "Mix", "Edit",
                  "Every Single Day", "feat. The Mix", "with The Live Band"):
@@ -307,7 +312,7 @@ def non_cn_account_pipeline(root):
 def cross_region_import_with_rich_metadata(root):
     session = FakeSession(root)
     fixture = session.fixture()
-    metadata = {"title": "光 (Remastered 2018)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"}
+    metadata = {"title": "サンプル曲 (Remastered 2018)", "artist": "サンプル歌手", "album": "サンプル盤 - EP"}
     cover = add_rich_tags(root, fixture, **metadata)
     source = build_source_info(link_region="jp", account_regions=["cn"], availability_region="cn",
                                requested_language="zh-Hans-CN", response_content_language="ja", returned_labels=metadata,
@@ -353,7 +358,7 @@ def cross_region_import_with_rich_metadata(root):
             and track["tag_warnings"] == ["ISRC differs (file JPABC1800001, catalog JPABC1800002)"],
             "Incoming labels, verified availability or library asset state was lost.")
     summary = format_task_summary(task)
-    for text in ("宇多田 ヒカル - 光", "ALAC 16-bit / 44.1 kHz (measured)", "Album 初恋 - EP",
+    for text in ("サンプル歌手 - サンプル曲", "ALAC 16-bit / 44.1 kHz (measured)", "Album サンプル盤 - EP",
                  "Edition Remastered 2018 / EP", "Disc 2/2", "Track 3/9", "Release date 2018-11-06",
                  "Cover embedded (PNG) + sidecar (PNG)", "Lyrics embedded + sidecar (LRC)", "Album artist Album Artist",
                  "ISRC JPABC1800001", "UPC 0043210123456", "Record label Fixture Records", "Content rating clean",
@@ -368,7 +373,7 @@ def cross_region_import_with_rich_metadata(root):
 
 
 def legacy_cross_region_already_in_library(root):
-    legacy_metadata = {"title": "Hikari (Remastered 2018)", "artist": "Utada", "album": "First Love - EP"}
+    legacy_metadata = {"title": "Sample Track (Remastered 2018)", "artist": "Sample Artist", "album": "Sample Album - EP"}
     path = make_audio(root, SONG, seconds=2)
     add_rich_tags(root, path, **legacy_metadata)
     reference = {**write_quality(root, path, SONG, STANDARD), **legacy_metadata}
@@ -379,7 +384,7 @@ def legacy_cross_region_already_in_library(root):
     before = library_snapshot(root)
 
     session = FakeSession(root)
-    incoming = {"title": "光 (Remastered 2018)", "artist": "宇多田ヒカル", "album": "初恋"}
+    incoming = {"title": "サンプル曲 (Remastered 2018)", "artist": "サンプル歌手", "album": "サンプル盤"}
     session.qualities[SONG] = {**reference, **incoming, "edition": "Remastered 2018", "track_number": 7, "disc_number": 1, **build_source_info(
         link_region="jp", account_regions=["cn"], availability_region="cn", requested_language="zh-Hans-CN",
         response_content_language="ja", returned_labels=incoming, lookup_stage="manifest",
@@ -397,7 +402,7 @@ def legacy_cross_region_already_in_library(root):
             and track["source"]["returned_labels"] == incoming and track["source"]["returned_language"] == "ja"
             and track["tags"]["album_artist"] == "Album Artist" and track["assets"]["lyrics"]["sidecars"],
             "Legacy inspection lost existing tags/assets or replaced incoming catalog provenance.")
-    for text in ("Utada - Hikari", "宇多田ヒカル - 光", "Remastered 2018 / EP",
+    for text in ("Sample Artist - Sample Track", "サンプル歌手 - サンプル曲", "Remastered 2018 / EP",
                  "Catalog region JP", "Availability region CN", "Lyrics embedded + sidecar (LRC)"):
         require(text in summary, f"Cross-region library hit omitted {text}.")
     existing_line, = (line for line in summary.splitlines() if "Existing library labels" in line)
@@ -902,16 +907,16 @@ def submit_staged_task(root, session, link):
 def staged_duplicate_pcm_verification_and_tier_coexistence(root):
     session = FakeSession(root)
     spec = (48000, 24)
-    relative = Path("CN Album", "Hikari.m4a")
-    labels = {"title": "Hikari", "artist": "CN Artist", "album": "CN Album"}
+    relative = Path("CN Album", "Sample Track.m4a")
+    labels = {"title": "Sample Track", "artist": "CN Artist", "album": "CN Album"}
     staged_tasks = []
     for same_path in (False, True):
         variants = ((440, "maroon", "already_in_library", None),
                     (523, "green", "needs_review", "destination_exists" if same_path else "pcm_mismatch"))
         for frequency, color, status, reason in variants:
-            alternate = relative if same_path else Path("JP Album", "光.m4a")
+            alternate = relative if same_path else Path("JP Album", "サンプル曲.m4a")
             source = session.fixture(spec=spec, frequency=frequency, relative_path=alternate)
-            cover = tag_fixture(session, source, SONG, {"title": "光", "artist": "JP Artist", "album": "JP Album"},
+            cover = tag_fixture(session, source, SONG, {"title": "サンプル曲", "artist": "JP Artist", "album": "JP Album"},
                                 color=color)
             task = submit_staged_task(root, session, f"https://music.apple.com/jp/song/{SONG}")
             staged_tasks.append((task, status, reason))
@@ -942,7 +947,7 @@ def staged_duplicate_pcm_verification_and_tier_coexistence(root):
                     and library_snapshot(root) == before, "Staged duplicate handling changed the original artifact or index.")
             if status == "already_in_library":
                 require(track["metadata"] == labels and track["tags"] == original["tags"] and track["assets"] == original["assets"]
-                        and track["source"]["returned_labels"]["title"] == "光" and track["duplicate_verified"]
+                        and track["source"]["returned_labels"]["title"] == "サンプル曲" and track["duplicate_verified"]
                         and track["duplicate_cleaned"] and track["pcm_verified"] and track["pcm_match"]
                         and track["pcm_sha256"] == track["existing_pcm_sha256"]
                         and set(track["duplicate_cleanup_files"]) == {str(path), str(lyrics)}
@@ -1199,13 +1204,13 @@ def late_album_artwork_and_cleanup_guards(root):
 
 
 def cross_region_three_case_regression(root):
-    song_id, unavailable_id = "1444573374", "910000009"
+    song_id, unavailable_id = "910000021", "910000009"
     session = FakeSession(root)
     references, staged = {}, {}
     languages = {"cn": "zh-Hans-CN", "jp": "ja", "us": "en-US"}
-    labels = {"cn": {"title": "Hikari (Remastered 2018)", "artist": "Hikaru Utada", "album": "First Love - EP"},
-              "jp": {"title": "光 (Remastered 2018)", "artist": "宇多田 ヒカル", "album": "初恋 - EP"},
-              "us": {"title": "Hikari (Remastered 2018)", "artist": "Utada", "album": "First Love (US)"}}
+    labels = {"cn": {"title": "Sample Track (Remastered 2018)", "artist": "Sample Artist", "album": "Sample Album - EP"},
+              "jp": {"title": "サンプル曲 (Remastered 2018)", "artist": "サンプル歌手", "album": "サンプル盤 - EP"},
+              "us": {"title": "Sample Track (Remastered 2018)", "artist": "Sample Artist US", "album": "Sample Album (US)"}}
 
     def link(region):
         return f"https://music.apple.com/{region}/song/{song_id}"
@@ -1289,7 +1294,7 @@ def cross_region_three_case_regression(root):
                 require(path != jp_receipt[0] and jp_receipt[0].read_bytes() == jp_receipt[1],
                         "Finishing the staged US duplicate rewrote the staged JP receipt.")
 
-    preview = {"title": "赤黑断龙", "artist": "Fixture Artist", "album": "Fixture Album",
+    preview = {"title": "示例缺曲", "artist": "Fixture Artist", "album": "Fixture Album",
                "artwork_url": "https://cdn.invalid/private-preview"}
     with runner(root, session) as pipeline:
         for checks, stage, reason, status in (
@@ -1825,7 +1830,7 @@ def redirected_unicode_cli(root):
     session.download_status = "retryable"
     with runner(root, session) as pipeline:
         task = pipeline.submit_url(url())
-    title = "♪ · → 光 ヒカリ"
+    title = "♪ · → 試聴 サンプル"
     task["tracks"][0].update(title=title, status="needs_review")
     library_index.atomic_write_json(Path(task["task_record_path"]), task)
     (root / "staging" / "other.m4a").touch()
@@ -1881,8 +1886,8 @@ def privacy_retry_and_cli(root):
     reports = "".join(path.read_text(encoding="utf-8") for path in (root / "reports").rglob("*.json"))
     require(not any(token in reports + output for token in ("://", "private", "Bearer", "example.invalid", "eyJfixture")),
             "Task, validation, index or CLI output exposed private data.")
-    for script in ("music_qa.py", "download_samples.py", "check_no_alac.py", "validate_audio.py", "pipeline.py"):
-        args = [SONG] if script in ("music_qa.py", "download_samples.py") else ["run"] if script == "pipeline.py" else []
+    for script in ("music_qa.py", "validate_audio.py", "pipeline.py"):
+        args = [SONG] if script == "music_qa.py" else ["run"] if script == "pipeline.py" else []
         for flag, value in (("--language", "ja_JP"), ("--storefront", "jpn")):
             if script == "pipeline.py" and flag == "--storefront":
                 continue
@@ -1894,10 +1899,10 @@ def privacy_retry_and_cli(root):
 def summary_statuses(root):
     for status in ("imported", "already_in_library", "retryable", "not_found", "no_alac", "needs_review",
                    "quarantined", "failed"):
-        track = {"status": status, "song_id": SONG, "artist": "宇多田ヒカル", "title": "光", "album": None,
-                 "metadata": {"title": "Hikari", "artist": "Utada"}, "tag_warnings": [], "source": {
+        track = {"status": status, "song_id": SONG, "artist": "サンプル歌手", "title": "サンプル曲", "album": None,
+                 "metadata": {"title": "Sample Track", "artist": "Sample Artist"}, "tag_warnings": [], "source": {
                      "link_region": "jp", "account_regions": ["jp"], "availability_region": "jp",
-                     "returned_labels": {"title": "光", "artist": "宇多田ヒカル"}, "requested_language": "ja"}}
+                     "returned_labels": {"title": "サンプル曲", "artist": "サンプル歌手"}, "requested_language": "ja"}}
         if status not in ("not_found", "no_alac"):
             track["expected"] = {"sample_rate": 96000, "bit_depth": 24}
         if status in ("imported", "already_in_library"):
@@ -1906,7 +1911,7 @@ def summary_statuses(root):
             track["audio"] = {"sample_rate": 44100, "bit_depth": 0, "codec": "aac"}
         task = {"status": status, "task_id": "test", "task_record_path": "test.json", "tracks": [track]}
         text = format_task_summary(task)
-        require("None" not in text and text.count("宇多田ヒカル - 光") == 1 and "Availability region JP" in text
+        require("None" not in text and text.count("サンプル歌手 - サンプル曲") == 1 and "Availability region JP" in text
                 and ("(measured)" in text) == ("audio" in track)
                 and ("(source)" in text) == ("expected" in track and "audio" not in track)
                 and (status != "quarantined" or "AAC (measured)" in text), f"Misleading summary for {status}")
@@ -2092,7 +2097,7 @@ def cover_whitelists_and_reports(root):
     require(acquisition_fields({**acquisition, "origin": ["network"]}) is None
             and acquisition_fields({k: v for k, v in acquisition.items() if k != "origin"}) is None,
             "S06 accepted an invalid acquisition origin.")
-    for path in ("D:cover.jpg", r"\\server\cover.jpg", "/cover.jpg", r"\cover.jpg", "folder/../cover.jpg",
+    for path in ("X:cover.jpg", r"\\server\cover.jpg", "/cover.jpg", r"\cover.jpg", "folder/../cover.jpg",
                  "1", "Artist/cover.png", "./cover.jpg", "Album/cover.jpg?private",
                  "http://private.invalid/cover.jpg", "token=secret/cover.jpg", "user@example.org/cover.jpg", "x\ncover.jpg"):
         require(acquisition_fields({**acquisition, "reused_from": path}) == acquisition,
@@ -2100,7 +2105,7 @@ def cover_whitelists_and_reports(root):
     relative = "Artist/Album/cover.jpg"
     require(acquisition_fields({**acquisition, "reused_from": relative})["reused_from"] == relative,
             "S08 rejected a safe source path.")
-    path_keys = {r"D:\fixture\url-dir\artwork_url": False, "D:/fixture/url-dir/cover.jpg": True}
+    path_keys = {r"X:\fixture\url-dir\artwork_url": False, "X:/fixture/url-dir/cover.jpg": True}
     safe = metadata_helpers.report_safe({"nested": [{**private, "exception": "public ://hidden.invalid/cover"}],
                                         "expected": path_keys, "input_url": COVER_TEMPLATE,
                                         "resolved_url": COVER_TEMPLATE, "url_type": "song", "signed_urls_saved": True})
@@ -2579,7 +2584,7 @@ def main(args):
         require("music_runtime" not in sys.modules and "src.api" not in sys.modules, "An offline run loaded upstream.")
         require(not any(name == "src" or name.startswith("src.") for name in sys.modules),
                 "An orchestration test loaded an upstream module.")
-        adapter = Path(__file__).with_name("verify_stage1_adapter.py").resolve()
+        adapter = Path(__file__).with_name("verify_adapter.py").resolve()
         result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(adapter)],
                                 capture_output=True, encoding="utf-8", timeout=180)
         boundary = json.loads(result.stdout)
@@ -2601,6 +2606,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, help="Isolated empty directory on drive D (default: project tmp).")
+    parser.add_argument("--work-dir", type=Path,
+                        help="Isolated empty directory on the project drive (default: project tmp).")
     parser.add_argument("--keep-temp", action="store_true", help="Keep the isolated fixture directory.")
     raise SystemExit(main(parser.parse_args()))

@@ -42,22 +42,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 
 ## 4. 提交前的验证检查
 
-在提交 Pull Request 前，请按改动范围运行相关检查（使用项目内置的 Python 运行时）：
+在提交 Pull Request 前，请按改动范围运行相关离线检查（均使用合成测试数据，无需 Apple Music 账号，通过项目内置 Python 运行）：
 
 ```powershell
-# 1. Stage 1 无账号离线回归套件（需先关闭本地后端）
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_synthetic_library.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_pipeline.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
+# 1. 无账号离线回归套件（需先关闭本地后端）
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\verify_synthetic_library.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\verify_pipeline.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\verify_adapter.py
 
 # 2. 配置、依赖与环境路径自检（后端与账号状态冒烟检查）
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\smoke_check.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\smoke_check.py
 
 # 3. 受控坏文件隔离流程验证（不触碰真实曲库）
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\check_quarantine.py
-
-# 4. 如有修改登录通道或超时逻辑，可运行无凭据登录探针
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\probe_login_deadlines.py
+.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\check_quarantine.py
 ```
 
 提交 PR 时，请在描述中明确说明：

@@ -5,6 +5,10 @@ import subprocess
 import sys
 import uuid
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 from launch import ROOT
 
 folder=ROOT/'staging'/'_controlled_negative'

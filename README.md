@@ -70,7 +70,7 @@ flowchart LR
 ## Current Scope & Limitations
 
 - **OS**: Windows 10 / 11 (x64).
-- **Region**: Runtime lookups use the signed-in account's reported regions and support cross-region share links. Offline regression and live **Apple Music Mainland China (`cn`)** single-track and cross-region three-case regression passed on 2026-12-13; live whole-album regression and non-CN account login, restart recovery, and import remain pending.
+- **Region**: Runtime lookups use the signed-in account's reported regions and support cross-region share links. Tested primarily with **Apple Music Mainland China (`cn`)** accounts; full-album live runs and non-CN account flows are not yet broadly verified.
 - **Audio Format**: Strictly downloads highest available **ALAC** (up to 24-bit / 192 kHz, no lossy fallback or automatic repair), alongside embedded metadata, `.lrc` lyrics (with translations/pronunciations), and high-resolution JPG cover art.
 - **Interface**: Single-entry CLI and interactive launcher (`Start-AMdownload.cmd`) chaining source QA, strict ALAC download, full-track decode verification, library import, resumable retry, and optional Explorer folder opening. The upstream TUI (`launch.py tui` / `Start-AMdownload.ps1 -Tui`), standalone `Validate-And-Import.cmd`, and `Play-Library.cmd` remain available for diagnostics and legacy staging. Existing library files are never overwritten.
 
@@ -103,7 +103,7 @@ cd AMdownload
 Install a Windows FFmpeg build (baseline 9.0.2) that includes `ffmpeg.exe`, `ffprobe.exe`, and `ffplay.exe`, then either add its `bin` folder to your `PATH` or set the `AMDOWNLOAD_FFMPEG_BIN` user environment variable:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "D:\Tools\ffmpeg\bin", "User")
+[Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "C:\Tools\ffmpeg\bin", "User")
 ```
 
 *(Reopen PowerShell after setting the environment variable.)*
@@ -156,26 +156,6 @@ Setup then renders `config.toml` from the template, patches the local guest init
 | `Play-Library.cmd` | Offline menu for playing validated tracks via `ffplay` |
 | `Start-Backend.cmd` / `Stop-Backend.cmd` | Manually start or cleanly stop the local QEMU backend |
 
-### Development Checks
-
-Run the account-free offline regression suites from the repository root with the backend stopped:
-
-```powershell
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_synthetic_library.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_pipeline.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
-```
-
-- `scripts/verify_synthetic_library.py` (20 cases) checks strict standalone validation, PCM duplicate cleanup, tier coexistence and muted playback, quarantine and overwrite protection, interrupted import recovery, and the five-key Stage 0 index in an isolated D-drive directory under `tmp/`.
-- `scripts/verify_stage1_pipeline.py` (51 top-level cases, including the adapter subprocess) checks isolated receipts, verified library reuse and reacquisition, PCM conflicts, second-tier recovery, cover source-key/structure/privacy rules, crash-recoverable cover copy/finalization journals and report refresh, empty task-staging pruning, 9/10 completion and selective retry, Explorer targets, and path/redaction boundaries.
-- `scripts/verify_stage1_adapter.py` (16 cases) uses mocked HTTP with the real pinned upstream adapter. It checks catalog and session handling, cross-process and in-process cover reuse (including CDN shard normalization, anonymous cover transport, concurrent coalescing, local damage/tamper fallback without overwrite, PNG embedding, track-specific/playlist artwork separation, legacy index fallback, and file-scope boundaries), rejection of staged AAC and wrong-tier ALAC as existing downloads, sibling staged-path protection, album sidecar failures, cross-region lookups, and diagnostic UI redaction and file scope.
-
-The offline cross-region regression uses synthetic 96 kHz/24-bit ALAC and mocked catalog responses. JP《光》 and US《Hikari》 reuse one CN file with independent receipts, both before download and after staged PCM comparison. US《赤黑断龙》 covers a missing US catalog entry, CN unavailability, rate limiting, service failure and timeout. Live CN-account cross-region three-case regression passed on 2026-12-13; live whole-album regression and non-CN account verification remain pending.
-
-With the bundled Python, standalone QA accepts `scripts/music_qa.py --storefront JP --language ja <song_id>`. Without an override it uses the first signed-in region and prefers the configured language. For legacy staged files, `validate_audio.py` accepts these options with `--fetch-quality`. Task-owned files use their saved task settings. Standalone imports retain the five-key Stage 0 index entries and all 14 strict checks.
-
-`scripts/smoke_check.py` records backend readiness and acceleration and verifies the downloader's account status for both signed-in and unauthenticated sessions. `scripts/check_quarantine.py` can verify invalid-container quarantine in a fresh project root.
-
 ### Repository & Runtime Layout
 
 ```text
@@ -197,7 +177,7 @@ AMdownload/
 │   ├── pipeline_source.py            # Share URL parser & lazy pinned AppleMusicDecrypt adapter
 │   ├── catalog_metadata.py           # Storefront languages, editions, and source provenance
 │   ├── task_store.py                 # Independent per-task records & single-instance RunLock
-│   ├── library_index.py              # Atomic Stage 0-compatible library index & pending-import journal
+│   ├── library_index.py              # Atomic library index & pending-import journal
 │   ├── workspace_lock.py             # Cross-session Windows byte-range lock helper
 │   ├── backend.py                    # QEMU daemon, WHPX/TCG fallback, ownership guards & clean shutdown
 │   ├── login_transport.py            # Guest-RAM 2FA relay transport
@@ -206,7 +186,8 @@ AMdownload/
 │   ├── music_qa.py                   # Catalog & source stream spec lookup (no signed URLs saved)
 │   ├── music_runtime.py              # Headless upstream runtime bridge & redacted diagnostic UI
 │   ├── play_library.py               # Local offline playback menu
-│   └── verify_*.py / smoke_check.py  # Offline regression suites, smoke checks, quarantine & login probes
+│   └── playback_check.py             # Scoped offline playback verification helper
+├── tests/                            # Account-free offline regression suites (see CONTRIBUTING.md)
 │
 │  Generated locally at runtime (strictly excluded via .gitignore):
 ├── app/                              # Unpacked AppleMusicDecrypt runtime & bundled Python
@@ -228,22 +209,6 @@ See [SECURITY.md](SECURITY.md) for the full security model. In short:
 - The local backend binds exclusively to `127.0.0.1:12340`.
 - `ffprobe`, `ffmpeg`, and `ffplay` run with `-protocol_whitelist file,pipe`.
 - Never share a signed-in local working directory, as `backend/.../qemu/data.img` contains your personal session state.
-
----
-
-## Roadmap
-
-AMdownload is intentionally focused on **strict ALAC archival on Windows** rather than trying to become an all-in-one multi-format downloader or built-in music player. Near-term work focuses on completing a clean, single-submission archival loop ready for first-round real-world trials:
-
-- [x] **Single-Entry Pipeline & Fault Tolerance**: Combined source QA, strict ALAC download, full-track decode verification, library import, independent per-task records, resumable retry (missing tools, lookup failures, interrupted index/sidecar updates), cross-session locking, and Explorer folder opening into `Start-AMdownload.cmd`, while retaining `Play-Library.cmd` and the redacted diagnostic TUI. Verified offline and on live CN single-track runs.
-- [x] **Metadata and Cross-Region Provenance**: Track results and pipeline index entries include editions, order, file tags, assets, and region/language evidence. Login and lookup use the account's reported regions. Verified offline and on live CN cross-region runs.
-- [x] **Deduplication, Album Finalization & CN Cross-Region Regression**: Covers same-ID/tier library reuse, staged AAC/wrong-tier rejection, PCM duplicate verification and cleanup, tier coexistence, deferred shared artwork finalization, partial album completion (9/10 missing-track vs. retryable reporting), offline cross-region regression, and live CN-account three-case verification (2026-12-13).
-- [x] **Cross-Process Same-Album Cover Reuse & Receipt Refinement**: Reuse verified existing library artwork across processes via canonical source-key hashing, anonymous network fallback, and index-backed SHA-256/structure/audio checks (without persisting URLs or overwriting existing covers); distinguish newly archived (`archived_to_library`) vs. preserved (`kept_existing_library_cover`) covers in task receipts; record per-track `cover_acquisition` and optional `cover_source`; and prune empty completed task staging directories. Verified offline.
-- [ ] **Live Whole-Album & Incremental Album Track Regression**: Verify full-album submission, in-process artwork caching, and zero-request cover reuse when appending tracks to an existing album on a live CN account.
-- [ ] **CLI Output Polish, Quick-Start Onboarding & First-Round Trial**: Refine human-facing CLI output, tighten end-to-end setup/2FA/troubleshooting docs, and run first-round external trials.
-- [ ] **Non-CN Live Account Verification & `wrapper-lite` Fallback**: Verify non-CN login, restart recovery, and import when an account is available, and validate a `wrapper-lite` fallback before the pinned artifact expires on 2027-02-05 (retaining the verified local cache in the meantime).
-
-*Deferred until after first-round trial feedback*: further capabilities—such as bit-verified lossless ALAC → FLAC export for non-ALAC players/DAPs, batch auditing of existing local libraries, or a minimal graphical wrapper—will be scoped only where real usage warrants them.
 
 ---
 

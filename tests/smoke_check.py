@@ -10,6 +10,10 @@ import sys
 import tempfile
 import time
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 from project_paths import APP, ROOT, configure_environment
 import backend
 
@@ -75,7 +79,6 @@ report = {
     "all_passed": all(checks.values()),
     "music_downloaded": False,
     "account_login_attempted": False,
-    "song_validation_pending": True,
 }
 (ROOT / "reports").mkdir(parents=True, exist_ok=True)
 (ROOT / "reports" / "smoke-check.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

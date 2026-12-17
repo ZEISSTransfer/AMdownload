@@ -70,7 +70,7 @@ flowchart LR
 ## 当前支持范围与已知限制
 
 - **支持系统**：Windows 10 / 11（x64）。
-- **订阅与地区**：运行时按登录账号实际地区处理并支持跨区分享链接；已完成全套离线回归及 **Apple Music 中国大陆区（`cn`）** 单账号单曲与跨区三例实机回归（2026-12-13）。整张专辑实机回归以及非国区账号登录、重启恢复与入库仍待实机验证。
+- **订阅与地区**：运行时按登录账号实际地区处理并支持跨区分享链接；当前主要基于 **Apple Music 中国大陆区（`cn`）** 账号完成单曲与跨区链路验证，整张专辑批量实机场景与非国区账号尚未充分验证。
 - **音频规格**：当前默认采用严格 **ALAC** 策略（最高 24-bit / 192 kHz，关闭有损自动降级与自动修复），同时保存内嵌完整元数据、`.lrc` 歌词（含翻译与音译）及高分辨率 JPG 专辑封面。
 - **交互形态**：现已提供单入口命令行与交互主入口（`Start-AMdownload.cmd`），一次贴链接即串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、断点重试与打开目标目录；上游 TUI（`launch.py tui` / `Start-AMdownload.ps1 -Tui`）、独立 `Validate-And-Import.cmd` 与 `Play-Library.cmd` 保留用于诊断或旧暂存处理。正式库已有文件绝不覆盖。
 
@@ -104,7 +104,7 @@ cd AMdownload
 
 - **方式 A（推荐）**：设置用户环境变量 `AMDOWNLOAD_FFMPEG_BIN` 指向 FFmpeg 的 `bin` 目录：
   ```powershell
-  [Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "D:\Tools\ffmpeg\bin", "User")
+  [Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "C:\Tools\ffmpeg\bin", "User")
   ```
   *(设置后请重新打开终端窗口使环境变量生效)*
 - **方式 B**：将 FFmpeg 的 `bin` 目录加入系统或用户 `PATH`。
@@ -157,26 +157,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 | `Play-Library.cmd` | 从 `reports/library-index.json` 选择已入库曲目，通过 `ffplay` 离线播放 |
 | `Start-Backend.cmd` / `Stop-Backend.cmd` | 手动单独启动或优雅停止本地 QEMU 账号后端 |
 
-### 开发自检
-
-关闭后端后，在仓库根目录运行无账号离线回归套件：
-
-```powershell
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_synthetic_library.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_pipeline.py
-.\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\scripts\verify_stage1_adapter.py
-```
-
-- `scripts/verify_synthetic_library.py`（20 项用例）在 D 盘 `tmp/` 隔离目录验证独立严格验收、PCM 副本清理、异档共存及静音播放、坏文件隔离、覆盖保护、断点补记和 Stage 0 五字段索引。
-- `scripts/verify_stage1_pipeline.py`（51 项顶层用例，含适配器子进程）离线验证独立回执、曲库成品核验和缺失补下、PCM 冲突、第二档位断点恢复、封面来源键/结构校验与隐私白名单、崩溃可恢复的封面复制/收尾日志与验收报告刷新、空任务暂存目录清理、9/10 部分完成和选择性重试、资源管理器定位及路径/脱敏边界。
-- `scripts/verify_stage1_adapter.py`（16 项用例）通过模拟 HTTP 传输验证真实锁定上游适配器，包括目录查询和会话、跨进程与同进程封面复用（CDN 分片归一化、匿名无凭据获取、并发合并、本地损坏/篡改回退且不覆盖、PNG 嵌入、曲目专属/歌单异封面隔离、旧版索引兼容与文件边界）、同名暂存 AAC 或错误档位 ALAC 的识别、同任务未决暂存路径保护、专辑附属文件异常、跨区三例以及诊断界面的脱敏和文件范围。
-
-跨区三例使用合成的 96 kHz/24-bit ALAC 和模拟目录响应完成离线回归。JP《光》和 US《Hikari》在下载前命中和暂存后核对 PCM 两种情况下，均复用同一份 CN 成品，各自生成独立回执。US《赤黑断龙》分别验证美区目录查无、国区不可用、限流、服务故障和超时。国区单账号跨区三例实机回归已通过（2026-12-13）；整张专辑实机回归与非国区账号仍待实机验证。
-
-使用随附 Python 执行独立源规格查询时，`scripts/music_qa.py` 支持 `--storefront JP --language ja`，默认使用首个登录地区并优先使用配置语言。独立验收旧暂存文件时，`validate_audio.py` 需配合 `--fetch-quality` 使用这两个选项。已有任务的文件沿用任务设置。独立入库保留 Stage 0 的五字段索引和全部 14 项严格检查。
-
-`scripts/smoke_check.py` 记录后端就绪状态及加速模式，并核对下载器在已登录和未登录时报告的账号状态。`scripts/check_quarantine.py` 支持在全新的项目根目录中验证无效容器的隔离流程。
-
 ### 仓库结构与运行时目录
 
 ```text
@@ -198,7 +178,7 @@ AMdownload/
 │   ├── pipeline_source.py        # 分享链接解析与惰性上游 AppleMusicDecrypt 适配器
 │   ├── catalog_metadata.py       # 目录语言、发行版本与来源信息
 │   ├── task_store.py             # 独立任务记录存储与单实例 RunLock
-│   ├── library_index.py          # 兼容 Stage 0 的原子曲库索引与待补记恢复日志
+│   ├── library_index.py          # 原子曲库索引与待补记恢复日志
 │   ├── workspace_lock.py         # 跨 Windows 会话字节范围文件锁
 │   ├── backend.py                # QEMU 后端守护进程、WHPX/TCG 自动切换、所有权保护与优雅停机
 │   ├── login_transport.py        # 基于来宾内存文件的本地 2FA 通信中继
@@ -207,7 +187,8 @@ AMdownload/
 │   ├── music_qa.py               # 曲目目录与源音质规格查询（不保存签名 URL）
 │   ├── music_runtime.py          # 上游无头运行时封装与脱敏诊断界面
 │   ├── play_library.py           # 本地曲库简易播放菜单
-│   └── verify_*.py / smoke_check.py # 离线回归套件、冒烟检查、坏文件隔离与登录探针
+│   └── playback_check.py         # 本地离线播放校验辅助脚本
+├── tests/                        # 面向开发者的无账号离线回归测试（见 CONTRIBUTING.md）
 │
 │  以下目录在运行期按需生成，均已被 .gitignore 隔离，绝不纳入版本控制：
 ├── app/                          # 解压后的上游 AppleMusicDecrypt 运行时与独立 Python
@@ -230,22 +211,6 @@ AMdownload 在设计上尽量将账号风险与本地媒体安全控制在最小
 - **纯本机回环通信**：账号后端仅绑定 `127.0.0.1:12340`，不向外部网络开放监听端口。
 - **媒体工具禁网白名单**：`ffprobe`、`ffmpeg`、`ffplay` 均显式指定 `-protocol_whitelist file,pipe`，避免解析本地媒体时发生意外网络请求。
 - **日志脱敏与数据隔离**：后端日志自动对 Bearer Token / JWT 做脱敏处理；账号数据盘 `data.img`、个人曲库及报告全部由 `.gitignore` 隔离在本机。**切勿将已登录的本地目录整体打包分享给他人。**
-
----
-
-## 发展路线图
-
-AMdownload 有意保持克制与聚焦：专注做好 **Windows 下的严格真 ALAC 无损归档与验真**，不追求成为大而全的多格式下载器或内置音乐播放器。近期目标是打通一条顺手、可交付他人首轮试用的归档闭环：
-
-- [x] **单入口主链路与容错**：已在 `Start-AMdownload.cmd` 串联源规格核对、严格 ALAC 下载、全曲解码验收、入库、独立任务记录、断点续验重试（缺工具/异常退出/源查询失败/移库后写索引或附属文件失败）、跨会话运行锁与目标文件夹定位，同时保留 `Play-Library.cmd` 与脱敏诊断 TUI；已完成离线回归及国区单曲实机验证。
-- [x] **元数据、来源与跨区处理**：回执与主流程曲库索引保存版本、曲序、文件标签、封面与歌词以及地区和语言依据；登录与目录查询使用账号实际地区，已完成离线回归及国区跨区实机验证。
-- [x] **去重、专辑收尾与国区跨区三例回归**：覆盖按 ID 和实测档位去重、暂存 AAC/错档防护、同档副本 PCM 核对与清理、异档共存、专辑延迟共享封面收尾、部分完成（9/10 缺曲与可重试拆分），以及跨区三例离线回归与国区单账号实机回归（2026-12-13）。
-- [x] **同专辑跨进程封面复用与回执细分**：在适配层按规范化封面来源哈希、匿名网络回退与曲库索引的 SHA-256/结构/音频校验跨进程复用本地已有封面（不落盘 URL 且绝不覆盖已有封面）；区分新归档（`archived_to_library`）与保留已有封面（`kept_existing_library_cover`）的收尾回执；记录逐曲 `cover_acquisition` 与可选 `cover_source`，并自动清理已完成任务的空暂存目录（已完成离线回归）。
-- [ ] **整张专辑与同专辑追加单曲实机回归**：在国区实机验证整张专辑批量提交、同进程缓存与跨进程追加单曲 0 次封面请求。
-- [ ] **打磨 CLI 展示、快速开始引导并开展首轮试用**：优化终端摘要可读性，补齐从 GitHub 克隆、环境准备、2FA 登录到按情境排错的清晰引导，再开展首轮外部试用。
-- [ ] **非国区账号实机验收与 `wrapper-lite` 备选跟进**：按可用时机补齐非国区账号登录/重启恢复/入库验证，并在 `2027-02-05` 到期前验证 `wrapper-lite` 备选来源（在此期间保留通过校验的本地缓存）。
-
-*首轮试用后的备选方向（暂不预先堆叠）*：诸如面向不支持 ALAC 设备/随身播放器的真无损 FLAC 校验导出、本地既有无损曲库批量体检或极简图形入口等能力，将完全基于真实使用反馈再决定是否排期。
 
 ---
 
