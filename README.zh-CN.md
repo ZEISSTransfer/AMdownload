@@ -11,6 +11,8 @@
 
 [English](README.md) | **简体中文**
 
+[快速开始](#快速开始) · [首个任务](#first-task) · [遇到问题时](#遇到问题时)
+
 </div>
 
 ---
@@ -83,11 +85,13 @@ flowchart LR
 | **操作系统** | Windows 10 / 11 x64（建议启用 Windows Hypervisor Platform / WHPX 以加速本地后端启动；未启用时将自动回退至 TCG 软件模拟） |
 | **FFmpeg** | 需单独安装包含 `ffmpeg.exe`、`ffprobe.exe`、`ffplay.exe` 的 Windows 版 FFmpeg（测试基线：**FFmpeg 9.0.2**），并将 `bin` 目录加入 `PATH` 或配置环境变量 `AMDOWNLOAD_FFMPEG_BIN` |
 | **Python 运行时** | 初始化脚本将固定版本的独立 WinPython 3.12.10 安装到 `app/amd-e1fc954b1dcb/.venv`，或复用已通过校验的旧版安装包。 |
-| **Apple Music 订阅** | 有效的 Apple Music 中国大陆区订阅账号（需可接收 6 位双重认证验证码） |
+| **账号** | 有效的 Apple Music 订阅，以及可接收双重认证验证码的受信任设备或电话号码。目前主要用中国大陆区账号实测。 |
 
 ---
 
 ## 快速开始
+
+请在 Windows 10 或 11 x64 上打开 PowerShell。克隆命令需要 Git，初始化需要联网并提前准备外部 FFmpeg。脚本会安装 Python 和 QEMU。已完成安装且登录仍有效时，可直接跳到[运行首个任务](#first-task)。
 
 ### 1. 克隆仓库
 
@@ -95,7 +99,7 @@ flowchart LR
 
 ```powershell
 git clone https://github.com/ZEISSTransfer/AMdownload.git
-cd AMdownload
+Set-Location AMdownload
 ```
 
 ### 2. 配置外部 FFmpeg
@@ -104,10 +108,13 @@ cd AMdownload
 
 - **方式 A（推荐）**：设置用户环境变量 `AMDOWNLOAD_FFMPEG_BIN` 指向 FFmpeg 的 `bin` 目录：
   ```powershell
-  [Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "C:\Tools\ffmpeg\bin", "User")
+  $bin = 'C:\Tools\ffmpeg\bin'  # 改成实际目录
+  Get-Item "$bin\ffmpeg.exe", "$bin\ffprobe.exe", "$bin\ffplay.exe" -ErrorAction Stop
+  $env:AMDOWNLOAD_FFMPEG_BIN = $bin
+  [Environment]::SetEnvironmentVariable('AMDOWNLOAD_FFMPEG_BIN', $bin, 'User')
   ```
-  *(设置后请重新打开终端窗口使环境变量生效)*
-- **方式 B**：将 FFmpeg 的 `bin` 目录加入系统或用户 `PATH`。
+  先确认三个文件都存在，再执行最后两行，分别用于当前 PowerShell 和以后启动的窗口。
+- **方式 B**：将 FFmpeg 的 `bin` 目录加入系统或用户 `PATH`。执行 `Get-Command ffmpeg.exe, ffprobe.exe, ffplay.exe`，确认三项都指向同一目录。
 
 ### 3. 初始化运行环境
 
@@ -117,7 +124,9 @@ cd AMdownload
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.ps1
 ```
 
-首次安装时，脚本会逐文件核验固定版本 AppleMusicDecrypt（`e1fc954b1dcb`）的源码包，解压独立的 WinPython 3.12.10，并在安装锁定的 Python 依赖时校验 SHA-256。无需手动安装 Python。`wrapper-lite` 是单独锁定的依赖，由它提供 QEMU，当前构建产物将于 2027-02-05 到期。
+看到 `AMdownload is configured. Open Login-AMdownload.cmd for the first login.` 即表示初始化完成。若提前停止，请先按报错提示处理，再从项目根目录重新运行。
+
+首次安装时，脚本会逐文件核验固定版本 AppleMusicDecrypt（`e1fc954b1dcb`）的源码包，解压独立的 WinPython 3.12.10，并在安装锁定的 Python 依赖时校验 SHA-256。无需手动安装 Python。QEMU 由单独锁定的 `wrapper-lite` 提供，[当前构建产物](https://github.com/SyngUp/wrapper/actions/runs/42351661878/artifacts/13565524179)将于 2027-02-05 到期。到期会影响重新下载，请保留 `packages/` 中已通过校验的缓存。
 
 随后，脚本会根据模板生成 `config.toml`，修补本地虚拟机的 initramfs 镜像，并创建所需运行目录。[默认配置模板](config/downloader.toml)
 
@@ -125,14 +134,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 - **缓存归档**通过校验后会自动复用。旧版安装包为 `packages/AppleMusicDecrypt-e1fc954b1dcb-Windows.zip`。使用 `-AppleMusicDecryptMode Source` 可选择源码安装，使用 `-AppleMusicDecryptMode Legacy` 则要求存在通过校验的旧版安装包。
 - **初始化失败**时会显示出错的归档或 Python 步骤。下载失败时可检查保留的 `.partial` 文件，Python 安装及导入详情见 `logs/setup-applemusicdecrypt-*.log`。
 
-### 4. 日常使用流程
+### 4. 登录并确认会话有效
 
-1. **首次登录或会话失效时**：双击 `Login-AMdownload.cmd`，在本地控制台按提示输入 Apple ID、密码及 6 位 2FA 验证码。登录完成后会自动核验账号会话状态。
-2. **单入口下载、验收并入库**：双击 `Start-AMdownload.cmd`（也可在命令行直接传入分享链接）：
+1. 在项目目录双击 `Login-AMdownload.cmd`。在本机窗口依次输入 Apple ID 和密码，输入密码时屏幕不会显示字符。
+2. 等窗口明确提示 `2FA code` 再输入六位验证码。验证码同样隐藏，留空直接回车会取消本次登录。
+3. 看到 `The Apple Music session is ready for …` 和账号地区后，说明会话验证通过。此后只需在会话失效或不可用时重新登录。
+
+**要等多久？** 登录会沿用上次记录的加速方式。首次没有记录时默认用软件模拟（TCG），可能需要几分钟。常规后端启动会优先尝试 Windows 虚拟机监控程序平台（WHPX），失败时可回退到 TCG。WHPX 通常更快。登录中继的总超时设为 12 分钟，提交验证码后的各阶段另有更短的超时。请保持窗口打开，等它报告结果。
+
+<a id="first-task"></a>
+
+### 5. 运行首个任务并找到文件
+
+1. 双击 `Start-AMdownload.cmd`。看到 `Ready` 后，先选一首你有权归档的单曲，粘贴 Apple Music 分享链接并回车。
+2. 等待最终回执。传输到 100% 后还要校验和入库。单曲回执中，`Available 1 / Missing 0` 表示文件已可用。`Added 1` 表示新入库，`Existing 1` 表示复用了已核验的曲库文件。
+3. 输入 `o` 并回车，在资源管理器中打开目标目录，核对曲名和发行版本。标题栏显示目录地区，详细地区与音频规格见 `reports/tasks/<task_id>.json`。完成后输入 `exit` 退出。
+
+### 遇到问题时
+
+| 现象 | 下一步 |
+| --- | --- |
+| 提示缺少 FFmpeg 工具 | 回到第 2 步核对目录。修改环境变量后重新打开启动窗口。 |
+| 登录失败或出现 `session_unavailable` | 若有 `reports/login-attempt.json`，先查看最后一个登录阶段。关闭任务窗口，重新登录并等到地区确认提示。 |
+| `Missing` 大于零 | 输入 `tasks` 查看最近的任务 ID。若回执给出 `retry <task_id>`，处理原因后复制该命令重试。单独输入 `retry` 会选择最近一个可重试任务。 |
+| 出现 `Review` 或 `Failed`，没有重试命令 | 查看任务记录中对应曲目的原因，保留原位的暂存文件。仅提供 AAC 的曲目无法通过 ALAC 验收。 |
+| 界面显示错乱 | 关闭启动窗口，在项目根目录的 PowerShell 中依次执行 `$env:AMDOWNLOAD_UI = '0'` 和 `.\Start-AMdownload.cmd`，即可使用原文本入口。 |
+
+## 任务处理与回执说明
+
+1. **单曲、专辑和歌单的处理与恢复**
    - 粘贴 Apple Music 单曲、专辑或歌单分享链接；程序自动核对源档位、按任务隔离目录（`staging/.tasks/<task_id>/`）下载严格 ALAC、完成 `ffprobe` 与 `ffmpeg` 全曲解码校验、移入 `library/` 并更新 `reports/library-index.json`，同时写入独立任务记录 `reports/tasks/<task_id>.json`。
    - 每次提交只处理本任务的音频。汇总时可能会统计其他任务的暂存文件数。
    - 曲目 ID 与实测 ALAC 档位一致且原文件通过核验时，跳过下载。原文件缺失时可以补下。首个档位以曲目 ID 为索引键，其他档位使用 `<song_id>::<codec_id>`，需分别存放。同档暂存副本通过验收且解码后的 PCM SHA-256 一致时，才清理其独占歌词和音频。PCM 不一致或路径冲突时，保留暂存文件待复核。
-   - 专辑部分完成时显示完成曲数，例如 `Completed 9/10 audio tracks`。重试只处理列为可重试的曲目。仅有 AAC 的曲目列为不可重试的缺曲。
+   - 专辑部分完成时回执可显示 `Available 9 / Missing 1`。重试只处理列为可重试的曲目。仅有 AAC 的曲目列为不可重试的缺曲。
    - 已建立可信来源绑定的曲库封面可跨进程复用：适配层按规范化封面来源哈希（统一 Apple 图片 CDN 主机分片且不落盘任何原始 URL）结合 `library-index.json`、SHA-256、JPEG/PNG 结构与对应音频完整性核验复用本地封面；若本地封面缺失、被用户替换或损坏，则自动通过无目录凭据的匿名 HTTPS 请求回退拉取官方原图并嵌入新曲，同时绝不覆盖曲库已有封面（缺失时正常归档补齐）。
    - 整个任务结束重试后，再按目录处理共享封面。目录内还有音频、待补记的入库记录或待复核曲目时保留封面。其余目录中，有入库曲目时补齐曲库封面并保留已有封面，回执中明确区分本任务新写入（`archived_to_library`）与保留已有封面（`kept_existing_library_cover`）。无新入库曲目但已清理同档副本时，可清理暂存封面（`cleaned_after_duplicate`）；全部隔离时，封面留在暂存区。任务完结且无待处理记录或残留文件时，自动清理空的 `staging/.tasks/<task_id>/` 目录。
    - 逐曲回执按可用信息显示艺人、歌名、专辑、版本和碟序曲序。音频规格在测量前标为 `source`（源档位），探测文件或核实已有索引后标为 `measured`（实测档位）。入库时记录文件标签、内嵌及附属封面与歌词状态、标签提示。命中已有成品时分别展示本次目录标签与原文件的标签、曲序和附件，保留原文件和索引。
@@ -141,7 +175,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
    - 输入 `o` / `open` 或在命令行加 `--open-folder`，即可在资源管理器中定位新入库或复用的文件，部分完成的专辑也可打开已完成曲目的目录。
    - 若遇到缺工具/工具异常退出、源查询临时失败、或移库后写索引/附属文件失败，程序会保留文件并给出可复制的重试命令（交互模式输入 `retry`，或运行 `Start-AMdownload.cmd --retry <task_id>`）；确认为损坏或非 ALAC 的文件会移入 `quarantine/` 隔离。
    - 输入 `exit` 退出；仅当本次窗口自己启动了后端时才会自动安全关停（复用已有后端时不会误停）。
-3. **本地播放与诊断入口**：可直接用 foobar2000、MusicBee 等第三方播放器打开目标文件夹，或双击 `Play-Library.cmd` 离线试听。`Validate-And-Import.cmd` 仍可用于独立暂存补验，`scripts/Start-AMdownload.ps1 -Tui`（或 `-Legacy`）可启动带日志脱敏的上游诊断界面。
+2. **本地播放与诊断入口**：可直接用 foobar2000、MusicBee 等第三方播放器打开目标文件夹，或双击 `Play-Library.cmd` 离线试听。`Validate-And-Import.cmd` 仍可用于独立暂存补验，`scripts/Start-AMdownload.ps1 -Tui`（或 `-Legacy`）可启动带日志脱敏的上游诊断界面。
 
 ---
 

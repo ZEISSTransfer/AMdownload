@@ -11,6 +11,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[Quick Start](#quick-start) · [First task](#first-task) · [Troubleshooting](#if-something-goes-wrong)
+
 </div>
 
 ---
@@ -83,11 +85,13 @@ flowchart LR
 | **OS** | Windows 10 / 11 x64 (WHPX recommended for fast VM boot; automatically falls back to TCG emulation if unavailable) |
 | **FFmpeg** | External Windows build containing `ffmpeg.exe`, `ffprobe.exe`, and `ffplay.exe` (tested baseline: **FFmpeg 9.0.2**), added to `PATH` or configured via `AMDOWNLOAD_FFMPEG_BIN` |
 | **Python** | Setup installs pinned standalone WinPython 3.12.10 into `app/amd-e1fc954b1dcb/.venv` or reuses a verified legacy bundle. |
-| **Subscription** | An active Apple Music CN subscription capable of receiving 2FA verification codes |
+| **Account** | An active Apple Music subscription and access to a trusted device or phone number for 2FA. Live testing has focused on Mainland China accounts. |
 
 ---
 
 ## Quick Start
+
+Use Windows PowerShell on Windows 10 or 11 x64. You need Git for the clone command, internet access for setup and an external FFmpeg build. Setup supplies Python and QEMU. If you already have a working installation and session, skip to [your first task](#first-task).
 
 ### 1. Clone into a Private Writable Directory
 
@@ -95,7 +99,7 @@ Account session state (`data.img`) is stored inside your local project directory
 
 ```powershell
 git clone https://github.com/ZEISSTransfer/AMdownload.git
-cd AMdownload
+Set-Location AMdownload
 ```
 
 ### 2. Configure FFmpeg
@@ -103,10 +107,13 @@ cd AMdownload
 Install a Windows FFmpeg build (baseline 9.0.2) that includes `ffmpeg.exe`, `ffprobe.exe`, and `ffplay.exe`, then either add its `bin` folder to your `PATH` or set the `AMDOWNLOAD_FFMPEG_BIN` user environment variable:
 
 ```powershell
-[Environment]::SetEnvironmentVariable("AMDOWNLOAD_FFMPEG_BIN", "C:\Tools\ffmpeg\bin", "User")
+$bin = 'C:\Tools\ffmpeg\bin'  # Replace with your actual folder
+Get-Item "$bin\ffmpeg.exe", "$bin\ffprobe.exe", "$bin\ffplay.exe" -ErrorAction Stop
+$env:AMDOWNLOAD_FFMPEG_BIN = $bin
+[Environment]::SetEnvironmentVariable('AMDOWNLOAD_FFMPEG_BIN', $bin, 'User')
 ```
 
-*(Reopen PowerShell after setting the environment variable.)*
+Check that all three files exist before setting the variable. The two assignments cover this PowerShell session and future launches. If you use `PATH` instead, run `Get-Command ffmpeg.exe, ffprobe.exe, ffplay.exe` and check that all three resolve to the same folder.
 
 ### 3. Run Initial Setup
 
@@ -116,7 +123,9 @@ Run setup from the project root in PowerShell.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.ps1
 ```
 
-On a fresh install, setup verifies each file in the pinned AppleMusicDecrypt source archive (`e1fc954b1dcb`), unpacks standalone WinPython 3.12.10, and checks SHA-256 hashes when installing pinned Python dependencies. No manual Python installation is needed. `wrapper-lite` remains a separate pinned dependency and supplies QEMU. Its current artifact expires on 2027-02-05.
+Wait for `AMdownload is configured. Open Login-AMdownload.cmd for the first login.` If setup stops earlier, fix the reported error and rerun it from the project root.
+
+On a fresh install, setup verifies each file in the pinned AppleMusicDecrypt source archive (`e1fc954b1dcb`), unpacks standalone WinPython 3.12.10, and checks SHA-256 hashes when installing pinned Python dependencies. No manual Python installation is needed. The separate `wrapper-lite` package supplies QEMU. Its [pinned build artifact](https://github.com/SyngUp/wrapper/actions/runs/42351661878/artifacts/13565524179) expires on 2027-02-05. This affects fresh downloads. Keep your verified `packages/` cache.
 
 Setup then renders `config.toml` from the template, patches the local guest initramfs, and creates local working directories. [Default configuration template](config/downloader.toml)
 
@@ -124,14 +133,39 @@ Setup then renders `config.toml` from the template, patches the local guest init
 - **Cached packages** are automatically reused after verification. The legacy bundle is `packages/AppleMusicDecrypt-e1fc954b1dcb-Windows.zip`. Use `-AppleMusicDecryptMode Source` to select the source packages or `-AppleMusicDecryptMode Legacy` to require the verified legacy bundle.
 - **Setup failures** report the affected archive or Python step. Check the retained `.partial` file for download failures and `logs/setup-applemusicdecrypt-*.log` for Python installation and import details.
 
-### 4. Daily Usage
+### 4. Sign in and verify the session
 
-1. **Sign In**: Double-click `Login-AMdownload.cmd` and complete Apple ID + 6-digit 2FA authentication in the local terminal window.
-2. **Download, Verify & Import (Single Entry)**: Double-click `Start-AMdownload.cmd` (or pass a share URL directly on the command line):
+1. Double-click `Login-AMdownload.cmd` in the project folder. Enter your Apple ID and password locally. The password field shows no characters as you type.
+2. Wait for the `2FA code` prompt before entering the six digits. Input is hidden here too. Pressing Enter with an empty code cancels the attempt.
+3. Wait for `The Apple Music session is ready for …` followed by the account region. This confirms the session. Repeat login only if the session expires or becomes unavailable.
+
+**How long should I wait?** Login reuses the last recorded accelerator. With no record, the first login uses software emulation (TCG), which can take several minutes. Normal backend startup tries Windows Hypervisor Platform (WHPX) first and can fall back to TCG. WHPX is generally faster. The login relay has a 12-minute overall timeout and shorter checks after code entry. Leave the window open until you see a result.
+
+<a id="first-task"></a>
+
+### 5. Run one task and find the result
+
+1. Double-click `Start-AMdownload.cmd`. At `Ready`, paste one Apple Music share link for a track you have permission to archive and press Enter. Use a single track for the first run.
+2. Wait for the receipt. A transfer at 100% still needs verification and import. For one track, `Available 1 / Missing 0` means the file is available. `Added 1` means a new import and `Existing 1` means a verified library match.
+3. Enter `o` to open the destination in Explorer. Check the title and edition against the link. The header shows the catalog region. For detailed region and audio information, see `reports/tasks/<task_id>.json`. Enter `exit` when finished.
+
+### If something goes wrong
+
+| What you see | Next step |
+| --- | --- |
+| A missing FFmpeg tool | Check the folder in step 2. Restart the launcher after changing the environment. |
+| Login failed or `session_unavailable` | Check the last phase in `reports/login-attempt.json` if present. Close the task window, sign in again and wait for the region confirmation. |
+| `Missing` is nonzero | Enter `tasks` for recent IDs. After fixing the cause, use the receipt's `retry <task_id>` command if shown. Bare `retry` selects the latest retryable task. |
+| `Review` or `Failed` without a retry command | Check the track reason in the task record. Keep staged files in place. A track available only in AAC cannot pass the ALAC requirement. |
+| The display is garbled | Close the launcher. In PowerShell at the project root, run `$env:AMDOWNLOAD_UI = '0'` then `.\Start-AMdownload.cmd` for the original prompt. |
+
+## How tasks and receipts work
+
+1. **Processing and recovery** for a song, album or playlist
    - Paste an Apple Music song, album, or playlist share link. AMdownload queries source specs, downloads strict ALAC into an isolated per-task staging directory (`staging/.tasks/<task_id>/`), runs `ffprobe` + full `ffmpeg` decode verification, imports passed tracks into `library/`, updates `reports/library-index.json`, and saves an independent task record at `reports/tasks/<task_id>.json`.
    - Each submission processes only its own audio. The summary may count other staged files.
    - A verified match on song ID and measured ALAC tier skips the download. Missing files can be downloaded again. The first tier uses the song ID as its index key. Additional tiers use `<song_id>::<codec_id>` and need distinct paths. A staged copy must pass validation and match the library file's decoded PCM SHA-256 before cleanup removes its lyrics and audio. PCM and path conflicts keep the staged file for review.
-   - A partial album receipt shows counts such as `Completed 9/10 audio tracks`. Retry processes only the tracks listed as retryable. An AAC-only track remains listed as missing.
+   - A partial album receipt can show `Available 9 / Missing 1`. Retry processes only the tracks listed as retryable. An AAC-only track remains listed as missing.
    - Verified artwork can be reused across processes via a canonical cover source-key hash (normalizing Apple image CDN host shards without persisting URLs) paired with index-backed SHA-256, JPEG/PNG structure, and audio-integrity checks. Missing, modified, or damaged local artwork falls back to an anonymous HTTPS fetch (without catalog credentials) to embed official artwork in the new track without overwriting any existing library cover; missing covers are still archived.
    - Shared covers wait until retries finish. A folder with remaining audio, a pending import or a track under review keeps its covers. Otherwise, AMdownload archives missing covers alongside imported tracks without replacing existing artwork, recording `archived_to_library` for covers newly written by the task and `kept_existing_library_cover` when existing library artwork was preserved. A folder with cleaned duplicates and no imports can discard its staged covers (`cleaned_after_duplicate`), while a folder with only quarantined tracks keeps them in staging. Completed tasks with no pending records or leftover files automatically prune their empty `staging/.tasks/<task_id>/` workspace.
    - A track result shows the artist, title, album, edition cues and order when available. The audio specification is marked `source` before measurement and `measured` after probing or verifying an indexed file. File tags, embedded and sidecar artwork and lyrics, and advisory warnings accompany validated imports. A library hit shows the incoming catalog labels and the existing file's own labels, order and assets without changing the file or index.
@@ -140,7 +174,7 @@ Setup then renders `config.toml` from the template, patches the local guest init
    - Enter `o` / `open` or pass `--open-folder` to reveal imported or reused files in Windows Explorer, including completed tracks from partial albums.
    - If FFmpeg/ffprobe is missing/crashes, catalog lookup fails transiently, or writing the index/sidecar fails after move, AMdownload retains the file with an actionable retry command (`retry` in interactive mode or `Start-AMdownload.cmd --retry <task_id>`). Actual corrupt or non-ALAC files are moved to `quarantine/`.
    - Type `exit` when finished so a backend started by this window shuts down cleanly (an already-running backend is left running).
-3. **Play Locally or Troubleshoot**: Open the imported folder directly in your preferred audio player, or double-click `Play-Library.cmd` to test offline playback via `ffplay`. `Validate-And-Import.cmd` remains available for standalone staging recovery, and `scripts/Start-AMdownload.ps1 -Tui` (or `-Legacy`) opens the pinned upstream diagnostic UI with redacted logs.
+2. **Play Locally or Troubleshoot**: Open the imported folder directly in your preferred audio player, or double-click `Play-Library.cmd` to test offline playback via `ffplay`. `Validate-And-Import.cmd` remains available for standalone staging recovery, and `scripts/Start-AMdownload.ps1 -Tui` (or `-Legacy`) opens the pinned upstream diagnostic UI with redacted logs.
 
 ---
 
