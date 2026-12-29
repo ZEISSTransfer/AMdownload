@@ -144,6 +144,22 @@ Setup then renders `config.toml` from the template, patches the local guest init
 
 ---
 
+### Default interactive album view
+
+The prompt opens at `Ready`. Press `?` then Enter for help. Controls and status messages are in English. Track, album and artist names retain the language returned by the catalog. To try the [offline preview](CONTRIBUTING.md#cli-preview), use the bundled Python after setup.
+
+New deployments include the UI by default. Use `-IncludeCliUI:$false` with the setup script to omit it. To upgrade an older bundled x64 Python 3.12 deployment, run `.\scripts\Install-CliUI.ps1 -Download` once. For offline setup, prepare wheels with `.\scripts\Get-DeploymentPackages.ps1 -CliUIOnly`, copy `packages\cli-ui-wheels`, then run `.\scripts\Install-CliUI.ps1`. The lock file hash selects an isolated installation directory so previous versions remain available for rollback.
+
+Double-click `Start-AMdownload.cmd` to launch. Dark true-color terminals automatically display the task's existing artwork and matching theme when available. Windows Terminal reports the active tab's background at startup. Classic Windows consoles use the current palette. Light or unknown backgrounds, limited color depth and `NO_COLOR` use native text. Set `$env:AMDOWNLOAD_UI = '0'` to restore the text prompt. Remove this variable or set it to `1` to return to the album view. Startup never installs packages.
+
+The interface keeps the terminal's own colors until it loads usable artwork. The header shows the resource type, catalog region (initially the link region) and target format ALAC. The bars use the cover palette and respond to transfer events. Single tracks show metadata and progress beside the cover. Albums and playlists retain their track lists.
+
+Windows Terminal sessions reporting Sixel support and compatible cell dimensions display artwork up to 320×320 pixels. For the largest preview, use at least 120 columns and 30 rows. Other dark true-color terminals use half-block previews. The active Windows Terminal session restores its background and title after each task. Global theme settings and system borders stay unchanged.
+
+F2 toggles the mini bar and F3 toggles details. Both preserve drafts. You can also enter `m` or `d`. Page Up and Page Down browse tracks. Ctrl + Up or Down selects a track. Esc resumes following. After completion, F2 or F3 recalls the last result and Esc dismisses it. Receipts remain in terminal history.
+
+Use `queue`, `drop 2`, or `tasks` while busy. Links, retries and folder requests run serially. Confirming `exit` finishes the current operation and discards pending items. One-shot, redirected, JSON and diagnostic commands retain their existing behavior.
+
 ## Entry Points & Project Layout
 
 ### Root Launchers

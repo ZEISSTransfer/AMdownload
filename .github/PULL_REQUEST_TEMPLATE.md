@@ -12,6 +12,7 @@
 - **运行过的检查**：
   - [ ] `prepare.py` / `Setup-AMdownload.ps1`
   - [ ] `tests/verify_synthetic_library.py` / `tests/verify_pipeline.py` / `tests/verify_adapter.py`
+  - [ ] 交互界面改动已运行 `tests/verify_cli_ui.py`、`tests/verify_cli_console.py` 和离线预览 `tests/preview_cli.py --once`
   - [ ] `tests/smoke_check.py`
   - [ ] `tests/check_quarantine.py`
   - [ ] 其他验证（请在下方说明）

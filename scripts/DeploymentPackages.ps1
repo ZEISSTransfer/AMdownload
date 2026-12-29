@@ -1,3 +1,4 @@
+$UiLockHash = '314503154068ec307bf0ddcb3ff25735169b6debab6e267fa8006edcfe892cbb'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 

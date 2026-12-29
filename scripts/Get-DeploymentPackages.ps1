@@ -1,4 +1,5 @@
-param([ValidateSet('Auto', 'Source', 'Legacy')][string]$AppleMusicDecryptMode = 'Auto')
+param([ValidateSet('Auto', 'Source', 'Legacy')][string]$AppleMusicDecryptMode = 'Auto',
+      [switch]$IncludeCliUI = $true, [switch]$CliUIOnly)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -49,6 +50,28 @@ function Get-VerifiedPackage {
     Write-Output "${name}: downloaded archive verified"
 }
 
+if ($IncludeCliUI -or $CliUIOnly) {
+    $uiLock = "$ProjectRoot\config\cli-ui.lock.txt"
+    Assert-DeploymentHash 'CLI UI requirements' $uiLock $UiLockHash
+    foreach ($line in Get-Content -LiteralPath $uiLock) {
+        if ($line -notmatch '^([\w-]+)==([\d.]+) --hash=sha256:([a-f0-9]{64})$') {
+            throw 'Unexpected CLI UI lock entry'
+        }
+        $name, $version, $hash = $Matches[1], $Matches[2], $Matches[3]
+        $folder = "$ProjectRoot\packages\cli-ui-wheels"
+        $cached = Get-ChildItem -LiteralPath $folder -Filter "$name-$version-*.whl" -ErrorAction SilentlyContinue |
+            Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $hash }
+        if ($cached) { continue }
+        $release = Invoke-RestMethod -Uri "https://pypi.org/pypi/$name/$version/json" -TimeoutSec 60
+        $wheel = @($release.urls | Where-Object { $_.digests.sha256 -eq $hash })
+        if ($wheel.Count -ne 1 -or $wheel[0].url -notmatch '^https://files\.pythonhosted\.org/' -or
+            $wheel[0].filename -notmatch '^[\w.-]+\.whl$') { throw "Missing pinned wheel for $name" }
+        Get-VerifiedPackage ([ordered]@{ name = $name; archive = "$folder\$($wheel[0].filename)"
+                                        url = $wheel[0].url; sha256 = $hash })
+    }
+    if ($CliUIOnly) { return }
+}
+
 if ($AppleMusicDecryptMode -eq 'Auto') {
     if (Test-Path -LiteralPath $LegacyPackage.archive) { $AppleMusicDecryptMode = 'Legacy' }
     else { $AppleMusicDecryptMode = 'Source' }
@@ -74,6 +97,7 @@ Get-VerifiedPackage $WrapperPackage
 $lockFile = "$ProjectRoot\reports\versions.lock.json"
 [ordered]@{
     schema = 2
+    cli_ui_sha256 = if ($IncludeCliUI) { $UiLockHash } else { $null }
     prepared_at_utc = [DateTime]::UtcNow.ToString('o')
     applemusicdecrypt = $downloader
     packages = @($WrapperPackage)

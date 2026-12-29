@@ -145,6 +145,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 
 ---
 
+### 默认双栏交互界面
+
+启动后显示 `Ready`，输入 `?` 并回车查看帮助。操作提示和状态使用英文，歌名、专辑名和艺人名保留上游目录返回的语言。安装后可用随包 Python 运行[离线预览](CONTRIBUTING.md#cli-preview)。
+
+新部署默认安装界面依赖，可给 `Setup-AMdownload.ps1` 加 `-IncludeCliUI:$false` 跳过。旧版随包 Python 3.12 x64 环境可在项目根目录运行一次 `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Install-CliUI.ps1 -Download`。离线安装可先在联网副本运行 `.\scripts\Get-DeploymentPackages.ps1 -CliUIOnly`，复制 `packages\cli-ui-wheels` 后运行同一安装命令并去掉 `-Download`。依赖按 `config/cli-ui.lock.txt` 的哈希分目录存放，升级和回退保留旧目录，不修改上游环境。
+
+直接双击 `Start-AMdownload.cmd` 即可进入新界面。深色真彩终端会在任务取得封面后自动显示封面和自适应主题，无需设置环境变量。Windows Terminal 启动时查询当前标签页的背景色，传统 Windows 控制台读取当前调色板。浅色、背景无法识别、色深不足或设置了 `NO_COLOR` 时使用原生文字。不会为了预览另行请求封面。
+
+启动和解析时沿用终端原色，读取到封面后自动切换到专辑配色。没有可用封面时保持原色。标题栏显示资源类型、曲目所在的目录地区和目标格式 ALAC。目录地区尚未确定时使用链接地区。频谱图标随封面取色、随传输事件变化。单曲视图把歌名、艺人、专辑和传输进度放在封面右侧。专辑和歌单保留曲目列表。
+
+Windows Terminal 报告支持 Sixel 且字符格匹配时，封面随窗口大小调整，最大 320×320 像素。建议使用至少 120 列、30 行。其余深色真彩环境使用半块字符。任务期间会临时调整支持该功能的终端的背景和标题，结束后恢复，不改全局主题或系统窗口边框。
+
+输入链接后仍可继续编辑。F2 切换迷你栏，F3 切换详情，两者都保留草稿。功能键被占用时输入 `m` 或 `d` 并回车。PgUp / PgDn 翻页，Ctrl + ↑ / ↓ 逐曲查看，Esc 恢复跟随。完成后可用 F2 或 F3 回看上次结果，Esc 收起回看区。回执保留在终端历史中。
+
+用 `queue` 查看等待项，`drop 2` 移除第二项。`tasks` 可随时查询。链接、`retry` 与 `open` 按顺序执行。忙时再次输入 `exit` 确认，当前操作完成后退出，未启动项丢弃。
+
+启动时不会联网安装。设置 `$env:AMDOWNLOAD_UI = '0'` 恢复文本模式。缺输入依赖或重定向时自动使用文本模式，缺 Pillow 时省略封面。单次链接、JSON、诊断入口保持原有行为。
+
 ## 入口脚本与目录结构
 
 ### 根目录快捷入口

@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- The default interactive CLI now shows single tracks, albums and playlists with a persistent command line, live transfer metrics and per-track results. F2 toggles the mini view and F3 toggles details without clearing a draft. Links, retries and folder requests run one at a time.
+- English controls preserve catalog titles and artist names. The CLI uses native terminal colors until artwork arrives. Compatible Windows Terminal sessions display up to 320×320 Sixel artwork. The preview reuses existing cover data.
+- Setup installs isolated, hash-pinned UI dependencies. Existing installations can run `scripts/Install-CliUI.ps1 -Download`. Set `AMDOWNLOAD_UI=0` for the original prompt. One-shot commands, JSON output and upstream diagnostic modes keep their previous behavior.
+- Offline UI tests and a synthetic Windows Terminal preview are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Single-entry pipeline and fault-tolerance foundation (`scripts/pipeline.py`, `scripts/pipeline_source.py`, `scripts/task_store.py`, `scripts/library_index.py`, `scripts/workspace_lock.py`):
   - Chains source QA, strict ALAC download into isolated per-task staging (`staging/.tasks/<task_id>/`), `ffprobe` + full `ffmpeg` decode verification, library import, independent per-task records (`reports/tasks/<task_id>.json`), resumable `--retry`, and path-validated Windows Explorer folder opening under `Start-AMdownload.cmd`.
   - Limits validation and import to the owning task. The summary counts other staged audio files separately.

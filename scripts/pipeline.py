@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 import backend
+from cli_commands import parse as parse_command
 from catalog_metadata import (CatalogParser, build_source_info, cover_acquisition_fields, cover_source_fields,
                               default_language_for_regions,
                               normalize_regions, redact_message, report_safe, safe_metadata_text,
@@ -47,7 +48,8 @@ def open_destination_folders(paths: list[Path | str], *, root: Path = ROOT, runn
 class PipelineRunner:
     def __init__(self, *, root=ROOT, ffmpeg_bin=FFMPEG_BIN, backend_controller=backend, session_factory=UpstreamSession,
                  folder_opener=open_destination_folders, index_writer=None, sidecar_transfer=None,
-                 interactive=False, auto_open_folder=False):
+                 interactive=False, auto_open_folder=False, observer=None):
+        self.observer = observer
         self.root = root.resolve()
         self.ffmpeg_bin = ffmpeg_bin.resolve()
         self.backend = backend_controller
@@ -60,6 +62,13 @@ class PipelineRunner:
         self._session = None
         self._backend_owner = None
         self._lock = None
+
+    def _notify(self, task, phase, track=None, received=0, total=0):
+        if self.observer is not None:
+            try:
+                self.observer(task, phase, track, received, total)
+            except Exception:
+                pass  # Display failures cannot change a task checkpoint.
 
     def __enter__(self):
         self._acquire_lock()
@@ -135,6 +144,7 @@ class PipelineRunner:
         return self._finish_attempt(task, open_folder=open_folder)
 
     def _resolve_task(self, task: dict):
+        self._notify(task, "Resolving")
         try:
             url, language = reference_url(task.get("reference")), task.get("requested_language")
             parsed = parse_apple_music_url(url) if url else None
@@ -189,6 +199,7 @@ class PipelineRunner:
                 track.update(status="retryable", stage="download_pending")
             task["tracks"].append(track)
         task_store.save_task_record(self.root, task)
+        self._notify(task, "Loading tracks")
         for track in task["tracks"]:
             if track["status"] == "retryable":
                 self._process_track(task, track, online=online)
@@ -237,6 +248,7 @@ class PipelineRunner:
         if task.get("stage") == "resolve_pending":
             self._resolve_task(task)
         else:
+            self._notify(task, "Loading tracks")
             for track in tracks:
                 if track["status"] == "retryable":
                     self._process_track(task, track, staged_only=staged_path is not None, fetch_quality=fetch_quality)
@@ -316,6 +328,7 @@ class PipelineRunner:
         return quality, (session, regions)
 
     def _process_track(self, task, track, *, online=None, staged_only=False, fetch_quality=True):
+        self._notify(task, "Checking source", track)
         staged = None
         try:
             if track.get("staged_path"):
@@ -363,9 +376,13 @@ class PipelineRunner:
             try:
                 options = {}
                 if isinstance(session, UpstreamSession):
+                    if self.observer is not None:
+                        options["progress"] = lambda phase, done, total: self._notify(task, phase, track, done, total)
+                        options["artwork"] = getattr(self.observer, "artwork", None)
                     options["protected_paths"] = {self._staged_path(task, Path(t["staged_path"])) for t in task["tracks"]
                                                   if t is not track and t.get("staged_path")
                                                   and t["status"] in {"needs_review", "retryable"}}
+                self._notify(task, "Preparing transfer", track)
                 outcome = session.download_track(spec, language=track["requested_language"], quality=quality, **options)
             except validation.ValidationErrorBase:
                 raise
@@ -423,6 +440,7 @@ class PipelineRunner:
                               retry_hint="Retry this track after checking the source metadata.")
         finally:
             task_store.save_task_record(self.root, task)
+            self._notify(task, "Result", track)
 
     def _use_existing_entry(self, track, entry):
         fields = validation.existing_artifact_fields(entry, root=self.root)
@@ -513,6 +531,7 @@ class PipelineRunner:
 
     def _validate_and_import_track(self, task, track, path, quality):
         source = self._apply_quality(track, report_fields(quality), cached=True)
+        self._notify(task, "Verifying and importing", track)
         record = validation.validate_staged_file(path, quality_data=quality, root=self.root, ffmpeg_bin=self.ffmpeg_bin,
                                                  task_id=task["task_id"], source_info=source, index_writer=self.index_writer,
                                                  cover_acquisition=track.get("cover_acquisition"),
@@ -854,6 +873,7 @@ class PipelineRunner:
             folder.rmdir()
 
     def _finish_attempt(self, task, *, open_folder, previously_available=()):
+        self._notify(task, "Saving artwork")
         if task["stage"] == "tracks_pending" and not any(t["status"] == "retryable" for t in task["tracks"]):
             task["stage"] = "complete"
         self._finalize_task_covers(task)
@@ -867,6 +887,7 @@ class PipelineRunner:
             except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
                 task["cover_finalization_error"] = type(error).__name__
         task_store.save_task_record(self.root, task)
+        self._notify(task, "Saving results")
         task["attempts"].append({"attempt": task["attempt_count"], "finished_at_utc": task_store.utc_now(),
                                  "status": task["status"], "summary": task["summary"]})
         should_open = self.auto_open_folder if open_folder is None else open_folder
@@ -1104,7 +1125,7 @@ def run_interactive(runner: PipelineRunner, *, language=None) -> int:
             line = input("AMdownload> ").strip()
             if not line:
                 continue
-            command, _, argument = line.partition(" ")
+            command, argument = parse_command(line)
             if command in {"exit", "quit"}:
                 return 0
             if command == "help":
@@ -1182,6 +1203,21 @@ def main(action: str, argv: list[str], *, root: Path = ROOT) -> int:
     output = redirect_stdout(sys.stderr) if args.json else nullcontext()
     with output, PipelineRunner(root=root, interactive=interactive, auto_open_folder=args.open_folder) as runner:
         if interactive:
+            if (os.getenv("AMDOWNLOAD_UI", "1") == "1" and sys.stdin.isatty() and sys.stdout.isatty()
+                    and os.getenv("TERM") != "dumb"):
+                try:
+                    import cli_ui
+                    cli_ui.activate(ROOT)
+                    from cli_ui.app import Terminal, interact
+                    terminal = Terminal(runner.root)
+                except Exception:
+                    pass  # Optional dependencies or console support unavailable.
+                else:
+                    try:
+                        if interact(runner, args.language, _display_summary, terminal):
+                            return 0
+                    except KeyboardInterrupt:
+                        return 0
             return run_interactive(runner, language=args.language)
         if action == "retry":
             task = runner.retry_task(args.task_id)

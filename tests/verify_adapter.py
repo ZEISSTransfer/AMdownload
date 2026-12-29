@@ -720,6 +720,10 @@ def artwork_pipeline(case, *, cover_format="jpg"):
 
     async def synthetic_stream(task, timeout_sec):
         final, part = rip.prepare_paths("alac", task.metadata, task.playlist)
+        if runner.observer:
+            task.update_status(Status.DOWNLOADING)
+            task.downloaded_bytes, task.total_bytes = 128, 512
+            await asyncio.sleep(.35)
         shutil.copy2(source, part)
         require(await rip.run_sync(rip.finalize_and_verify, str(part), str(final), task.metadata, "alac", task.logger),
                 "The real ripper could not finalize the offline artwork fixture.")
@@ -1034,6 +1038,10 @@ def cover_album_playlist_and_shared_staging(root, catalog):
                     "retained_in_staging": True, "passed": False, "reason": "synthetic_deferred_validation"}
 
         with artwork_pipeline(case) as (runner, _):
+            if mode == "same-album":
+                from cli_ui.model import Observer
+                events, covers = [], []
+                runner.observer = Observer(events.append, covers.append)
             if mode == "track-artwork":
                 with patch.object(validation, "validate_staged_file", side_effect=defer_audio):
                     partial = runner.submit_url(link)
@@ -1046,6 +1054,11 @@ def cover_album_playlist_and_shared_staging(root, catalog):
             else:
                 task = runner.submit_url(link)
         same = mode == "same-album"
+        if same:
+            samples = {e.index for e in events if e.phase == "Downloading" and (e.received, e.total) == (128, 512)}
+            require(samples == {0, 1} and covers == [catalog.cover, catalog.cover]
+                    and [e.phase for e in events].count("Verifying and importing") == 2
+                    and events[-1].phase == "Saving results", "Missing offline UI observations.")
         library_cover = verify_cover_record(case, task, first, catalog.cover, origin="network")
         other_cover = verify_cover_record(case, task, second, catalog.cover if same else different,
                                           origin="memory_cache" if same else "network", bound=same)

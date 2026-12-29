@@ -16,6 +16,7 @@ body:
         - 首次初始化（Setup-AMdownload.ps1 / FFmpeg 配置）
         - 本地账号登录与 2FA（Login-AMdownload.cmd / QEMU）
         - 下载流程（Start-AMdownload.cmd）
+        - CLI 交互、进度、封面或终端显示
         - 音频验收与入库（Validate-And-Import.cmd）
         - 本地播放（Play-Library.cmd）
         - 文档或其他
@@ -48,6 +49,13 @@ body:
       placeholder: "例如：Windows 11 24H2 x64，已开启 WHPX（或回退 TCG）"
     validations:
       required: true
+
+  - type: input
+    id: terminal
+    attributes:
+      label: 终端环境 / Terminal
+      description: 界面问题请注明终端、窗口列数和行数、深浅色，以及能否用 tests/preview_cli.py 复现。截图请遮挡输入内容和个人路径。
+      placeholder: "Windows Terminal，120×30，深色，F3 展开详情后可复现"
 
   - type: input
     id: ffmpeg_version

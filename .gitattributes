@@ -8,4 +8,5 @@
 *.yml text eol=lf
 config/applemusicdecrypt-source.sha256 text eol=lf
 config/applemusicdecrypt-requirements.lock.txt text eol=lf
+config/cli-ui.lock.txt text eol=lf
 LICENSE text eol=lf

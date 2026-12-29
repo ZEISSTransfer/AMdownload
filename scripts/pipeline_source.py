@@ -34,6 +34,17 @@ class CoverContext:
     song_id: str
     active: bool = True
     acquisition: dict | None = None
+    artwork: object = None
+
+
+def _sample_progress(task, progress):
+    try:
+        phase = {"DOWNLOADING": "Downloading", "PARSING": "Reading media", "DECRYPTING": "Decrypting",
+                 "SAVING": "Staging", "WAITING": "Queued", "DONE": "Transfer complete",
+                 "FAILED": "Transfer failed", "ALREADY_EXIST": "Checking existing file"}.get(str(task.status), "Processing")
+        progress(phase, max(0, int(task.downloaded_bytes or 0)), max(0, int(task.total_bytes or 0)))
+    except Exception:
+        pass
 
 
 @dataclass
@@ -525,6 +536,16 @@ class UpstreamSession:
             context.acquisition = cover_acquisition_fields({**meta, "origin": origin})
 
     async def _get_cover(self, url, cover_format, cover_size) -> bytes:
+        data = await self._cover_bytes(url, cover_format, cover_size)
+        context = _cover_context.get()
+        if context and context.active and context.artwork:
+            try:
+                context.artwork(data)
+            except Exception:
+                pass
+        return data
+
+    async def _cover_bytes(self, url, cover_format, cover_size) -> bytes:
         context = _cover_context.get()
         if context is not None and context.active:
             context.acquisition = None
@@ -705,7 +726,8 @@ class UpstreamSession:
             raise QualityReferenceError("The source quality lookup could not complete",
                                         reason="quality_lookup_failed") from None
 
-    def download_track(self, track_spec: TrackSpec, *, language: str, quality: dict, protected_paths=()) -> DownloadOutcome:
+    def download_track(self, track_spec: TrackSpec, *, language: str, quality: dict, protected_paths=(),
+                       progress=None, artwork=None) -> DownloadOutcome:
         from src.exceptions import CodecNotFoundException, SongNotPassIntegrityCheckException
         from src.flags import Flags
         from src.models import PlaylistInfo
@@ -730,10 +752,19 @@ class UpstreamSession:
         cover_context = None
         manager = self.ripper.download_manager
         register = manager.register_task
+        timer = None
+
+        def sample(task):
+            nonlocal timer
+            if cover_context.active:
+                _sample_progress(task, progress)
+                timer = asyncio.get_running_loop().call_later(.25, sample, task)
 
         async def capture(task):
             tasks.append(task)
             await register(task)
+            if progress and timer is None:
+                sample(task)
 
         async def rip_song():
             nonlocal cover_context
@@ -745,7 +776,7 @@ class UpstreamSession:
             async def verified(song_id, storefront):
                 return (song_id, storefront) == (track_spec.song_id, song.storefront)
 
-            cover_context = CoverContext(song_id=track_spec.song_id)
+            cover_context = CoverContext(song_id=track_spec.song_id, artwork=artwork)
             token = _cover_context.set(cover_context)
             loop = asyncio.get_running_loop()
             factory = loop.get_task_factory()
@@ -767,6 +798,10 @@ class UpstreamSession:
                 await self.ripper.rip_song(song, "alac", Flags(language=language), playlist=playlist, timeout_sec=300)
             finally:
                 cover_context.active = False
+                cover_context.artwork = None
+                if timer is not None:
+                    timer.cancel()
+                    _sample_progress(tasks[0], progress)
                 try:
                     loop.set_task_factory(factory)
                     leftovers = tuple(children)

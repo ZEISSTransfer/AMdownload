@@ -57,6 +57,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Setup-AMdownload.p
 .\app\amd-e1fc954b1dcb\.venv\python.exe -X utf8 -B .\tests\check_quarantine.py
 ```
 
+<a id="cli-preview"></a>
+
+### CLI 离线验收
+
+交互界面位于 `scripts/cli_ui/`。修改界面时请保留上游元数据原文，并检查英文控件在窄窗口中的显示。依赖单独安装到 `app/cli-ui-<哈希>/`。变更依赖时同步更新 `config/cli-ui.lock.txt` 和 `scripts/DeploymentPackages.ps1` 中的 `$UiLockHash`。
+
+在项目根目录的 Windows Terminal 中运行以下命令。预览使用合成数据，无需登录，也不会向曲库写入文件。
+
+```powershell
+$python = '.\app\amd-e1fc954b1dcb\.venv\python.exe'
+& $python -X utf8 -B .\tests\verify_cli_ui.py
+& $python -X utf8 -B .\tests\verify_cli_console.py
+& $python -X utf8 -B .\tests\preview_cli.py --frames --once
+```
+
+- 在最后一条命令末尾加 `--idle` 可只查看初始状态，加 `--single --japanese` 可检查日文单曲。生成的 `tmp/cli-*.png` 是根据应用渲染帧重建的预览图，不含系统窗口边框。
+- 用 `--manual` 替换 `--frames --once` 可手动试用。输入草稿后按 F2、F3 检查草稿保留，按 Esc 返回跟随模式。完成后用 `demo` 重放，输入 `exit` 退出。
+- 分别检查 80×24 和 120×30 窗口。确认任务结束后回执只出现一次，输入栏恢复终端原色。涉及启动入口时，另测 `AMDOWNLOAD_UI=0`、重定向和 JSON 输出。
+
 提交 PR 时，请在描述中明确说明：
 - 本次变更解决的问题或新增的能力；
 - 在什么环境下进行了测试（Windows 版本、FFmpeg 版本、是否开启 WHPX、是否涉及真实账号测试）；

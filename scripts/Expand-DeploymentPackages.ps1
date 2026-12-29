@@ -186,3 +186,7 @@ foreach ($package in $installations) {
     }
     Write-Output "$($package.name): extracted to $destination"
 }
+if ($lock.cli_ui_sha256) {
+    if ($lock.cli_ui_sha256 -ne $UiLockHash) { throw 'Refresh the CLI UI deployment lock.' }
+    & "$PSScriptRoot\Install-CliUI.ps1"
+}
